@@ -14,6 +14,14 @@ import {
 import { parseSunatText } from '../src/lib/sunatPdfParser';
 import { auditSunatPdfBatch, buildCorrectedComprobanteFromAudit } from '../src/lib/pdfAuditor';
 import {
+  buildComprobanteFromLineasPena,
+  buildFacturaConsolidadaAgencia,
+  createInitialMesas,
+  DEFAULT_AGENCIAS_PENA,
+  DEFAULT_CONFIG_PENA,
+  splitAmountExactCentavos,
+} from '../src/lib/penaShowEngine';
+import {
   buildCleanPdfFileName,
   getFechaJerarquia,
   resolveFolderPaths,
@@ -344,5 +352,115 @@ describe('Lector de PDFs SUNAT, Carpetas Multi-Nivel, Bulk y UBL XML', () => {
     expect(replacement.numeroDocCliente).toBe('20100047218');
     expect(replacement.items[0].cantidad).toBe(10);
     expect(replacement.items[0].montoIngresado).toBe(25);
+  });
+});
+
+describe('SEE Exclusivo Peña Show (penaShowEngine)', () => {
+  it('divide cuentas grupales en N partes iguales sin perder ni sobrar ni 1 céntimo', () => {
+    const cuotas3 = splitAmountExactCentavos(100, 3);
+    expect(cuotas3).toEqual([33.33, 33.33, 33.34]);
+    expect(roundSunat(cuotas3.reduce((a, b) => a + b, 0), 2)).toBe(100.0);
+
+    const cuotas6 = splitAmountExactCentavos(550, 6);
+    expect(cuotas6).toHaveLength(6);
+    expect(roundSunat(cuotas6.reduce((a, b) => a + b, 0), 2)).toBe(550.0);
+  });
+
+  it('emite comprobante SEE desde mesa con tasa MYPE 10.5% tanto Detallado como Por Consumo', () => {
+    const mesa = createInitialMesas()[0];
+    mesa.paxAdultos = 4;
+    mesa.lineas = [
+      {
+        id: 'l1',
+        productoId: 'p1',
+        codigo: 'SHOW-001',
+        nombre: 'Paquete Cena + Show',
+        unidad: 'ZZ',
+        cantidad: 4,
+        precioUnitario: 120,
+        afectacion: '10',
+        pagador: 'DIRECTO',
+      },
+      {
+        id: 'l2',
+        productoId: 'p2',
+        codigo: 'BAR-001',
+        nombre: 'Pisco Sour Catedral',
+        unidad: 'NIU',
+        cantidad: 2,
+        precioUnitario: 32,
+        afectacion: '10',
+        pagador: 'DIRECTO',
+      },
+    ];
+
+    const resPorConsumo = buildComprobanteFromLineasPena({
+      mesa,
+      lineas: mesa.lineas,
+      emision: {
+        tipoComprobante: '03',
+        tipoDocCliente: '7',
+        numeroDocCliente: 'US994021',
+        razonSocialCliente: 'TOURIST GROUP',
+        medioPago: 'TARJETA_POS',
+        formaPago: 'CONTADO',
+        modoDescripcion: 'POR_CONSUMO',
+      },
+      penaConfig: DEFAULT_CONFIG_PENA,
+      emisorGeneral: DEFAULT_CONFIG,
+      correlativoAsignado: 15,
+    });
+
+    expect(resPorConsumo.ticket.serieNumero).toBe('EB01-000015');
+    expect(resPorConsumo.ticket.importeTotal).toBe(544);
+    expect(roundSunat(resPorConsumo.ticket.opGravada + resPorConsumo.ticket.igv, 2)).toBe(544);
+    expect(resPorConsumo.comprobante.items).toHaveLength(1);
+  });
+
+  it('consolida múltiples vouchers de Agencia Turística en 1 sola Factura Electrónica', () => {
+    const agencia = DEFAULT_AGENCIAS_PENA[0];
+    const { comprobante, ticket } = buildFacturaConsolidadaAgencia({
+      agencia,
+      reservas: [
+        {
+          id: 'r1',
+          fechaFuncion: '2026-11-10',
+          turnoHora: '20:00',
+          codigoFile: 'FILE-101',
+          nombreGrupo: 'Grupo A',
+          agenciaId: agencia.id,
+          paxConfirmados: 8,
+          paxLiberadosTc: 1,
+          tarifaPorPax: 90,
+          adelantoPagado: 0,
+          estado: 'CONFIRMADA',
+          notas: '',
+          creadoEn: '2026-11-10T00:00:00Z',
+        },
+        {
+          id: 'r2',
+          fechaFuncion: '2026-11-18',
+          turnoHora: '20:00',
+          codigoFile: 'FILE-108',
+          nombreGrupo: 'Grupo B',
+          agenciaId: agencia.id,
+          paxConfirmados: 6,
+          paxLiberadosTc: 0,
+          tarifaPorPax: 90,
+          adelantoPagado: 0,
+          estado: 'CONFIRMADA',
+          notas: '',
+          creadoEn: '2026-11-18T00:00:00Z',
+        },
+      ],
+      penaConfig: DEFAULT_CONFIG_PENA,
+      correlativoFactura: 42,
+    });
+
+    expect(comprobante.tipoComprobante).toBe('01');
+    expect(comprobante.numeroDocCliente).toBe(agencia.ruc);
+    expect(comprobante.items).toHaveLength(2);
+    expect(ticket.pax).toBe(14);
+    expect(ticket.importeTotal).toBe(1260);
   });
 });

@@ -10,6 +10,7 @@ import {
   ListChecks,
   Menu,
   Moon,
+  Music,
   Rocket,
   Settings,
   Sparkles,
@@ -39,6 +40,7 @@ import { BandejaComprobantes } from './components/BandejaComprobantes';
 import { EstacionEmision } from './components/EstacionEmision';
 import { OrganizadorCarpetas } from './components/OrganizadorCarpetas';
 import { AuditoriaPdfs } from './components/AuditoriaPdfs';
+import { SeePenaShow } from './components/SeePenaShow';
 import { DashboardResumen } from './components/DashboardResumen';
 import { ClientesConfig } from './components/ClientesConfig';
 
@@ -50,6 +52,7 @@ export type NavTab =
   | 'CARPETAS'
   | 'AUDITORIA'
   | 'DASHBOARD'
+  | 'SEE_PENA'
   | 'GUIA'
   | 'CONFIG';
 
@@ -63,6 +66,7 @@ export default function App() {
   const [clientes, setClientes] = useState<ClienteFrecuente[]>(() => loadClientes());
   const [editingRecord, setEditingRecord] = useState<ComprobanteRecord | null>(null);
   const [emitFocusId, setEmitFocusId] = useState<string | null>(null);
+  const [mesasActivasPena, setMesasActivasPena] = useState<number>(0);
   const [toast, setToast] = useState<{ msg: string; tone: 'success' | 'error' | 'info' } | null>(null);
 
   useEffect(() => {
@@ -214,9 +218,14 @@ export default function App() {
 
   const activeMeta =
     workflowNav.find((n) => n.id === activeTab) ||
-    (activeTab === 'GUIA'
-      ? { label: 'Guía Operativa y S.O.S.', sub: 'Procedimiento oficial paso a paso y resolución de incidencias SUNAT' }
-      : { label: 'Configuración y Empresa', sub: 'Parámetros fiscales, directorio de clientes y respaldos portables' });
+    (activeTab === 'SEE_PENA'
+      ? {
+          label: 'SEE Exclusivo · Peña Show',
+          sub: 'Sistema de Emisión Electrónica, Salón POS, Agencias Turísticas, Tickets 80mm y Cierre de Función',
+        }
+      : activeTab === 'GUIA'
+        ? { label: 'Guía Operativa y S.O.S.', sub: 'Procedimiento oficial paso a paso y resolución de incidencias SUNAT' }
+        : { label: 'Configuración y Empresa', sub: 'Parámetros fiscales, directorio de clientes y respaldos portables' });
 
   const selectTab = (tab: NavTab) => {
     setActiveTab(tab);
@@ -291,6 +300,33 @@ export default function App() {
               </button>
             );
           })}
+        </div>
+
+        {/* Apartado Exclusivo: Suite Vertical SEE Peña Show */}
+        <div className="space-y-1 pt-2 border-t border-[var(--border-soft)]">
+          <div className="px-2.5 pb-1.5 text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)]">
+            Suite Especializada
+          </div>
+          <button
+            type="button"
+            onClick={() => selectTab('SEE_PENA')}
+            className={`w-full cursor-pointer text-left px-3 py-2.5 rounded-xl flex items-center gap-3 transition ${
+              activeTab === 'SEE_PENA'
+                ? 'fs-pill-peach shadow-xs'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] border border-transparent'
+            }`}
+          >
+            <Music className="w-4 h-4 shrink-0" style={{ color: 'var(--peach-text)' }} />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-extrabold truncate">SEE Peña Show</div>
+              <div className="text-[10px] opacity-80 truncate">Salón POS, Agencias & 80mm</div>
+            </div>
+            {mesasActivasPena > 0 && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full fs-pill-sage font-mono-num font-bold">
+                {mesasActivasPena}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="space-y-1 pt-2 border-t border-[var(--border-soft)]">
@@ -568,6 +604,22 @@ export default function App() {
                 setComprobantes((prev) => [...nuevos, ...prev]);
                 setActiveTab('BANDEJA');
               }}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'SEE_PENA' && (
+            <SeePenaShow
+              emisorGeneral={config}
+              comprobantesGlobales={comprobantes}
+              onRegisterComprobantes={(nuevos) => {
+                setComprobantes((prev) => [...nuevos, ...prev]);
+              }}
+              onJumpToEmitSol={(compId) => {
+                setEmitFocusId(compId);
+                setActiveTab('EMISION');
+              }}
+              onActiveTablesChange={setMesasActivasPena}
               onNotify={notify}
             />
           )}
