@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  FolderUp,
   HardDriveDownload,
   Sparkles,
   UploadCloud,
@@ -20,9 +21,10 @@ import type {
   FechaBaseCarpeta,
 } from '../types/sunat';
 import { buildFolderTreePreview, type FolderTreeNode } from '../lib/folderOrganizer';
-import { parseSunatPdfFile, type ParsedSunatPdf } from '../lib/sunatPdfParser';
+import { type ParsedSunatPdf } from '../lib/sunatPdfParser';
+import { extractFilesFromDataTransfer, ingestMassiveSunatFiles } from '../lib/pdfLiquidacionEngine';
 import { savePdfBlob } from '../lib/storage';
-import { calculateComprobante, formatFixed } from '../lib/sunatMath';
+import { calculateComprobante, formatFixed, roundSunat } from '../lib/sunatMath';
 import {
   downloadExcelContable,
   exportDirectToDiskFolder,
@@ -154,8 +156,12 @@ export const OrganizadorCarpetas: React.FC<OrganizadorCarpetasProps> = ({
   const [incluirReportes, setIncluirReportes] = useState<boolean>(true);
 
   const [scanningPdfs, setScanningPdfs] = useState<boolean>(false);
+  const [scanProgress, setScanProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
   const [scannedQueue, setScannedQueue] = useState<PdfMatchItem[]>([]);
   const [exporting, setExporting] = useState<boolean>(false);
+
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
 
   const diskSupported = useMemo(() => supportsDirectDiskExport(), []);
 
@@ -180,20 +186,24 @@ export const OrganizadorCarpetas: React.FC<OrganizadorCarpetasProps> = ({
     onUpdateConfig({ fechaBaseCarpeta: fb });
   };
 
-  const handleDropOrPickPdfs = async (fileList: FileList | null) => {
-    if (!fileList || !fileList.length) return;
-    const files = Array.from(fileList).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
-    if (!files.length) {
-      onNotify('Selecciona archivos en formato .PDF.', 'error');
-      return;
-    }
-
+  const processArchiveCandidates = async (rawItems: Array<{ file: File; relativePath: string }>) => {
+    if (!rawItems.length) return;
     setScanningPdfs(true);
+    setScanProgress({ done: 0, total: rawItems.length });
+
+    const { entries } = await ingestMassiveSunatFiles(
+      rawItems,
+      (info) => setScanProgress({ done: info.done, total: info.total }),
+      config.tasaIgvDefecto
+    );
+
     const items: PdfMatchItem[] = [];
     const usedIds = new Set<string>();
 
-    for (const file of files) {
-      const parsed = await parseSunatPdfFile(file);
+    for (const entry of entries) {
+      if (!entry.file) continue;
+      const file = entry.file;
+      const parsed = entry.parsed;
 
       let matched = comprobantes.find(
         (c) =>
@@ -237,9 +247,29 @@ export const OrganizadorCarpetas: React.FC<OrganizadorCarpetasProps> = ({
       });
     }
 
-    setScannedQueue(items);
     setScanningPdfs(false);
-    onNotify(`${items.length} archivo(s) PDF analizados. Confirma para archivar.`, 'success');
+    if (!items.length) {
+      onNotify('No se encontraron comprobantes PDF/XML válidos en la selección.', 'error');
+      return;
+    }
+    setScannedQueue((prev) => [...prev, ...items]);
+    const totalSoles = roundSunat(
+      items.reduce((acc, i) => acc + (i.parsed.tipoComprobante === '07' ? -(i.parsed.total || 0) : i.parsed.total || 0), 0),
+      2
+    );
+    onNotify(
+      `${items.length} documento(s) analizados (S/ ${formatFixed(totalSoles)}). Confirma para archivar.`,
+      'success'
+    );
+  };
+
+  const handleDropOrPickPdfs = async (fileList: FileList | null) => {
+    if (!fileList || !fileList.length) return;
+    const mapped = Array.from(fileList).map((f) => ({
+      file: f,
+      relativePath: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+    }));
+    await processArchiveCandidates(mapped);
   };
 
   const handleConfirmProcessPdfs = async () => {
@@ -286,18 +316,39 @@ export const OrganizadorCarpetas: React.FC<OrganizadorCarpetasProps> = ({
         const doc = item.parsed.docCliente || '-';
         const tipoDoc = doc.length === 11 ? '6' : doc.length === 8 ? '1' : '0';
         const total = item.parsed.total || 0;
-        const fecha = item.parsed.fechaEmision || hoy;
-        const tasaEstimada =
-          item.parsed.opGravada && item.parsed.igv && item.parsed.opGravada > 0
-            ? Math.round((item.parsed.igv / item.parsed.opGravada) * 1000) / 10
-            : config.tasaIgvDefecto;
+        const fechaEmi = item.parsed.fechaEmision || hoy;
+        const fechaConsumo = item.parsed.fechaServicioDetectada || fechaEmi;
+        const tasaEstimada = item.parsed.tasaIgvDetectada ?? config.tasaIgvDefecto;
+
+        const realItems =
+          item.parsed.items.length > 0
+            ? item.parsed.items.map((it) => ({
+                id: crypto.randomUUID(),
+                unidad: it.unidad === 'ZZ' ? 'ZZ' : 'NIU',
+                descripcion: it.descripcion,
+                cantidad: it.unidadesReales || it.cantidad || 1,
+                montoIngresado: it.totalLineaEstimado > 0 ? it.totalLineaEstimado : total,
+                esTotalLinea: true,
+                afectacion: (tasaEstimada > 0 ? '10' : '20') as '10' | '20',
+              }))
+            : [
+                {
+                  id: crypto.randomUUID(),
+                  unidad: 'ZZ',
+                  descripcion: `Comprobante ${item.parsed.serieNumero || item.file.name}`,
+                  cantidad: item.parsed.unidadesServicioDetectadas || 1,
+                  montoIngresado: total,
+                  esTotalLinea: true,
+                  afectacion: (tasaEstimada > 0 ? '10' : '20') as '10' | '20',
+                },
+              ];
 
         newlyCreated.push({
           id: crypto.randomUUID(),
           notaInterna: item.parsed.serieNumero || `PDF-${newlyCreated.length + 1}`,
           tipoComprobante: tipo,
-          fechaConsumo: fecha,
-          fechaEmisionSunat: fecha,
+          fechaConsumo,
+          fechaEmisionSunat: fechaEmi,
           serieSunat: item.parsed.serie || (tipo === '01' ? 'E001' : 'EB01'),
           numeroSunat: item.parsed.numero ? item.parsed.numero.padStart(6, '0') : '',
           tipoDocCliente: tipoDoc,
@@ -311,20 +362,10 @@ export const OrganizadorCarpetas: React.FC<OrganizadorCarpetasProps> = ({
           tasaIgv: tasaEstimada,
           recargoConsumoPct: 0,
           descuentoGlobal: 0,
-          formaPago: 'CONTADO',
+          formaPago: item.parsed.formaPago || 'CONTADO',
           incluirRefFechaEnDesc: false,
-          observaciones: `Importado automáticamente desde PDF oficial SUNAT (${item.file.name})`,
-          items: [
-            {
-              id: crypto.randomUUID(),
-              unidad: 'ZZ',
-              descripcion: 'Comprobante importado desde PDF SUNAT',
-              cantidad: 1,
-              montoIngresado: total,
-              esTotalLinea: true,
-              afectacion: tasaEstimada > 0 ? '10' : '20',
-            },
-          ],
+          observaciones: `Importado desde PDF oficial SUNAT (${item.file.name})`,
+          items: realItems,
           estado: 'ARCHIVADO',
           pdfAdjunto: meta,
           creadoEn: new Date().toISOString(),
@@ -405,34 +446,70 @@ export const OrganizadorCarpetas: React.FC<OrganizadorCarpetasProps> = ({
           </span>
         </div>
 
-        <label
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => {
-            e.preventDefault();
-            handleDropOrPickPdfs(e.dataTransfer.files);
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          onChange={(e) => {
+            handleDropOrPickPdfs(e.target.files);
+            e.target.value = '';
           }}
-          className="flex flex-col items-center justify-center p-7 rounded-2xl border-2 border-dashed border-[var(--border-strong)] hover:border-[var(--accent-bg)] bg-[var(--bg-inset)] cursor-pointer transition text-center"
+          className="hidden"
+          {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+        />
+        <input
+          ref={filesInputRef}
+          type="file"
+          multiple
+          accept=".pdf,.xml,.zip"
+          onChange={(e) => {
+            handleDropOrPickPdfs(e.target.files);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={async (e) => {
+            e.preventDefault();
+            const extracted = await extractFilesFromDataTransfer(e.dataTransfer);
+            await processArchiveCandidates(extracted);
+          }}
+          className="flex flex-col items-center justify-center p-7 rounded-2xl border-2 border-dashed border-[var(--border-strong)] hover:border-[var(--accent-bg)] bg-[var(--bg-inset)] transition text-center space-y-3"
         >
-          <UploadCloud className="w-8 h-8 mb-2" style={{ color: 'var(--accent-text)' }} />
-          <span className="text-sm font-bold text-[var(--text-primary)]">
-            {scanningPdfs
-              ? 'Analizando contenido de los PDFs...'
-              : 'Arrastre aquí los PDFs descargados de SUNAT o haga clic para seleccionar en lote'}
-          </span>
-          <span className="text-xs text-[var(--text-muted)] mt-1 max-w-xl">
-            Extrae automáticamente Serie-Número, Fecha de Emisión, RUC/DNI, Cliente e Importe Total; vincula registros existentes e importa comprobantes previos.
-          </span>
-          <input
-            type="file"
-            multiple
-            accept=".pdf"
-            onChange={(e) => {
-              handleDropOrPickPdfs(e.target.files);
-              e.target.value = '';
-            }}
-            className="hidden"
-          />
-        </label>
+          <UploadCloud className="w-8 h-8" style={{ color: 'var(--accent-text)' }} />
+          <div>
+            <div className="text-sm font-bold text-[var(--text-primary)]">
+              {scanningPdfs
+                ? `Analizando documento ${scanProgress.done} de ${scanProgress.total}...`
+                : 'Arrastra aquí tu Carpeta Completa de PDFs SUNAT o selecciona cientos de archivos / .ZIP'}
+            </div>
+            <div className="text-xs text-[var(--text-muted)] mt-1 max-w-xl">
+              Extrae el 100% de Serie-Número, Fecha de Emisión, Fecha de Servicio, Cliente, Cantidades e Importe Total; vincula registros y ordena tus carpetas automáticamente.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              disabled={scanningPdfs}
+              onClick={() => folderInputRef.current?.click()}
+              className="cursor-pointer px-4 py-2 rounded-xl fs-btn-primary text-xs font-bold flex items-center gap-1.5"
+            >
+              <FolderUp className="w-4 h-4" />
+              Subir Carpeta Completa
+            </button>
+            <button
+              type="button"
+              disabled={scanningPdfs}
+              onClick={() => filesInputRef.current?.click()}
+              className="cursor-pointer px-4 py-2 rounded-xl fs-btn-soft text-xs font-bold flex items-center gap-1.5"
+            >
+              <FileText className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
+              Seleccionar Archivos PDF / .ZIP
+            </button>
+          </div>
+        </div>
 
         {scannedQueue.length > 0 && (
           <div className="space-y-3 pt-2">

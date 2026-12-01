@@ -688,15 +688,27 @@ export function triggerDownload(blob: Blob, fileName: string): void {
 }
 
 /**
- * Importa filas desde un archivo Excel (.xlsx / .csv) subido por el usuario.
+ * Importa filas desde TODAS las hojas útiles de un archivo Excel (.xlsx / .xls / .csv) subido por el usuario.
  */
 export async function readSpreadsheetToLines(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
-  const wb = XLSX.read(buf, { type: 'array' });
-  const firstSheet = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, { header: 1, defval: '' });
-  return rows
-    .filter((r) => Array.isArray(r) && r.some((cell) => String(cell).trim() !== ''))
-    .map((r) => r.map((c) => String(c ?? '').trim()).join('\t'))
-    .join('\n');
+  const wb = XLSX.read(buf, { type: 'array', cellDates: false });
+  const allSheetBlocks: string[] = [];
+
+  for (const name of wb.SheetNames) {
+    if (/^(?:RESUMEN|PORTADA|CARATULA|DASHBOARD)$/i.test(name.trim()) && wb.SheetNames.length > 1) {
+      continue;
+    }
+    const sheet = wb.Sheets[name];
+    if (!sheet) continue;
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: true });
+    const lines = rows
+      .filter((r) => Array.isArray(r) && r.some((cell) => String(cell ?? '').trim() !== ''))
+      .map((r) => r.map((c) => String(c ?? '').replace(/\r?\n/g, ' ').trim()).join('\t'));
+    if (lines.length > 0) {
+      allSheetBlocks.push(lines.join('\n'));
+    }
+  }
+
+  return allSheetBlocks.join('\n');
 }

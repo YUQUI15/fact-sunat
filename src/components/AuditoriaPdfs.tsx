@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -8,6 +8,7 @@ import {
   FileSearch,
   FileSpreadsheet,
   Filter,
+  FolderUp,
   ListChecks,
   RotateCcw,
   ShieldAlert,
@@ -15,7 +16,8 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import type { ComprobanteRecord, EmpresaEmisoraConfig } from '../types/sunat';
-import { parseSunatPdfFile, type ParsedSunatPdf } from '../lib/sunatPdfParser';
+import { type ParsedSunatPdf } from '../lib/sunatPdfParser';
+import { extractFilesFromDataTransfer, ingestMassiveSunatFiles } from '../lib/pdfLiquidacionEngine';
 import {
   auditSunatPdfBatch,
   buildCorrectedComprobanteFromAudit,
@@ -56,6 +58,8 @@ export const AuditoriaPdfs: React.FC<AuditoriaPdfsProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [viewFilter, setViewFilter] = useState<'OBSERVADOS' | 'TODOS' | 'OK'>('OBSERVADOS');
   const [expandedTextId, setExpandedTextId] = useState<string | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
 
   // Reglas de detección configurables para cualquier negocio / error de precio
   const [rules, setRules] = useState<AuditRuleConfig>({
@@ -71,30 +75,39 @@ export const AuditoriaPdfs: React.FC<AuditoriaPdfsProps> = ({
     verificarReglasSunat: true,
   });
 
-  const handleFilesSelected = async (fileList: FileList | null) => {
-    if (!fileList || !fileList.length) return;
-    const files = Array.from(fileList).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
-    if (!files.length) {
-      onNotify('Selecciona archivos en formato .PDF de comprobantes SUNAT.', 'error');
+  const processAuditItems = async (items: Array<{ file: File; relativePath: string }>) => {
+    if (!items.length) return;
+    setScanning(true);
+    setScanCount({ done: 0, total: items.length });
+
+    const { entries } = await ingestMassiveSunatFiles(
+      items,
+      (info) => setScanCount({ done: info.done, total: info.total }),
+      config.tasaIgvDefecto
+    );
+
+    setScanning(false);
+    if (!entries.length) {
+      onNotify('No se encontraron archivos .PDF, .XML ni .ZIP válidos en la selección.', 'error');
       return;
     }
 
-    setScanning(true);
-    setScanCount({ done: 0, total: files.length });
-
-    const parsedList: RawUploadedPdf[] = [];
-    for (let i = 0; i < files.length; i++) {
-      const parsed = await parseSunatPdfFile(files[i]);
-      parsedList.push({
-        id: `aud_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
-        parsed,
-      });
-      setScanCount({ done: i + 1, total: files.length });
-    }
+    const parsedList: RawUploadedPdf[] = entries.map((e, i) => ({
+      id: `aud_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+      parsed: e.parsed,
+    }));
 
     setRawPdfs((prev) => [...prev, ...parsedList]);
-    setScanning(false);
-    onNotify(`Se analizaron ${parsedList.length} archivo(s) PDF con extracción de ítems.`, 'success');
+    onNotify(`Se analizaron ${parsedList.length} documento(s) con extracción completa de páginas e ítems.`, 'success');
+  };
+
+  const handleFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList || !fileList.length) return;
+    const mapped = Array.from(fileList).map((f) => ({
+      file: f,
+      relativePath: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+    }));
+    await processAuditItems(mapped);
   };
 
   // Re-evaluación instantánea cada vez que el usuario cambia el precio erróneo, el precio correcto o las reglas
@@ -353,35 +366,71 @@ export const AuditoriaPdfs: React.FC<AuditoriaPdfsProps> = ({
           </div>
         </div>
 
-        {/* Dropzone de Carga Masiva de PDFs */}
-        <label
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => {
-            e.preventDefault();
-            handleFilesSelected(e.dataTransfer.files);
+        {/* Dropzone de Carga Masiva de PDFs y Carpetas Completas */}
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          onChange={(e) => {
+            handleFilesSelected(e.target.files);
+            e.target.value = '';
           }}
-          className="flex flex-col items-center justify-center p-7 rounded-2xl border-2 border-dashed border-[var(--border-strong)] hover:border-[var(--accent-bg)] bg-[var(--bg-inset)] cursor-pointer transition text-center"
+          className="hidden"
+          {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+        />
+        <input
+          ref={filesInputRef}
+          type="file"
+          multiple
+          accept=".pdf,.xml,.zip"
+          onChange={(e) => {
+            handleFilesSelected(e.target.files);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={async (e) => {
+            e.preventDefault();
+            const extracted = await extractFilesFromDataTransfer(e.dataTransfer);
+            await processAuditItems(extracted);
+          }}
+          className="flex flex-col items-center justify-center p-7 rounded-2xl border-2 border-dashed border-[var(--border-strong)] hover:border-[var(--accent-bg)] bg-[var(--bg-inset)] transition text-center space-y-3"
         >
-          <UploadCloud className="w-8 h-8 mb-2" style={{ color: 'var(--accent-text)' }} />
-          <span className="text-sm font-bold text-[var(--text-primary)]">
-            {scanning
-              ? `Escaneando PDF ${scanCount.done} de ${scanCount.total}...`
-              : 'Arrastre aquí TODOS sus archivos PDF de SUNAT (10, 50 o 200 archivos a la vez)'}
-          </span>
-          <span className="text-xs text-[var(--text-muted)] mt-1 max-w-xl">
-            El auditor lee el contenido interno de cada PDF en segundos (cantidad, descripción y valor unitario con o sin IGV) para identificar exactamente cuáles deben anularse con Nota de Crédito.
-          </span>
-          <input
-            type="file"
-            multiple
-            accept=".pdf"
-            onChange={(e) => {
-              handleFilesSelected(e.target.files);
-              e.target.value = '';
-            }}
-            className="hidden"
-          />
-        </label>
+          <UploadCloud className="w-8 h-8" style={{ color: 'var(--accent-text)' }} />
+          <div>
+            <div className="text-sm font-bold text-[var(--text-primary)]">
+              {scanning
+                ? `Escaneando documento ${scanCount.done} de ${scanCount.total}...`
+                : 'Arrastra aquí tu Carpeta Completa o cientos de archivos PDF / XML / .ZIP'}
+            </div>
+            <div className="text-xs text-[var(--text-muted)] mt-1 max-w-xl">
+              Lee el 100% de las páginas, cantidades y valores unitarios de cada comprobante para detectar exactamente cuáles deben anularse con Nota de Crédito.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={() => folderInputRef.current?.click()}
+              className="cursor-pointer px-4 py-2 rounded-xl fs-btn-primary text-xs font-bold flex items-center gap-1.5"
+            >
+              <FolderUp className="w-4 h-4" />
+              Subir Carpeta Completa
+            </button>
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={() => filesInputRef.current?.click()}
+              className="cursor-pointer px-4 py-2 rounded-xl fs-btn-soft text-xs font-bold flex items-center gap-1.5"
+            >
+              <FileSearch className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
+              Seleccionar Archivos PDF / .ZIP
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Resultados de Auditoría */}

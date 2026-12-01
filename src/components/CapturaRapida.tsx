@@ -7,6 +7,7 @@ import {
   ClipboardPaste,
   Copy,
   FileSpreadsheet,
+  FolderUp,
   Info,
   Plus,
   Search,
@@ -39,9 +40,14 @@ import {
   validarDniPeru,
   validarRucPeru,
 } from '../lib/sunatValidators';
-import { bulkRowToComprobante, parseBulkLines } from '../lib/bulkParser';
+import {
+  bulkRowToComprobante,
+  importAnyFileToBulkRows,
+  parseBulkLines,
+  type BulkParsedRow,
+} from '../lib/bulkParser';
+import { extractFilesFromDataTransfer } from '../lib/pdfLiquidacionEngine';
 import { buildDescripcionSunat } from '../lib/sunatUblXml';
-import { readSpreadsheetToLines } from '../lib/exporters';
 
 interface CapturaRapidaProps {
   config: EmpresaEmisoraConfig;
@@ -113,8 +119,11 @@ export const CapturaRapida: React.FC<CapturaRapidaProps> = ({
   const [lookupLoading, setLookupLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [bulkText, setBulkText] = useState<string>('');
+  const [uploadedBulkRows, setUploadedBulkRows] = useState<BulkParsedRow[]>([]);
+  const [bulkLoading, setBulkLoading] = useState(false);
 
   const montoInputRef = useRef<HTMLInputElement | null>(null);
+  const bulkFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!editingRecord) return;
@@ -389,20 +398,46 @@ export const CapturaRapida: React.FC<CapturaRapidaProps> = ({
     }
   };
 
-  const bulkParsed = useMemo(() => parseBulkLines(bulkText, config), [bulkText, config]);
+  const bulkParsed = useMemo(() => {
+    const fromText = parseBulkLines(bulkText, config);
+    return [...uploadedBulkRows, ...fromText];
+  }, [uploadedBulkRows, bulkText, config]);
+
   const validBulkRows = useMemo(() => bulkParsed.filter((r) => !r.error), [bulkParsed]);
 
-  const handleUploadSpreadsheet = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const bulkSummary = useMemo(() => {
+    const totalUnidades = validBulkRows.reduce((acc, r) => acc + (r.cantidad || 1), 0);
+    const totalMonto = validBulkRows.reduce((acc, r) => acc + (r.monto || 0), 0);
+    return {
+      unidades: Math.round(totalUnidades * 100) / 100,
+      monto: Math.round(totalMonto * 100) / 100,
+    };
+  }, [validBulkRows]);
+
+  const processBulkFiles = async (files: File[]) => {
+    if (!files.length) return;
+    setBulkLoading(true);
     try {
-      const text = await readSpreadsheetToLines(file);
-      setBulkText(text);
-      onNotify(`Archivo "${file.name}" cargado. Revisa la vista previa e importa.`, 'success');
+      const { rows, summaryMsg } = await importAnyFileToBulkRows(files, config);
+      if (!rows.length) {
+        onNotify('No se encontraron registros válidos dentro del archivo seleccionado.', 'error');
+      } else {
+        setUploadedBulkRows((prev) => [...prev, ...rows]);
+        onNotify(summaryMsg, 'success');
+      }
     } catch {
-      onNotify('Error leyendo el archivo Excel/CSV.', 'error');
+      onNotify('Error leyendo el archivo seleccionado.', 'error');
+    } finally {
+      setBulkLoading(false);
     }
+  };
+
+  const handleUploadSpreadsheet = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const list = e.target.files;
+    if (!list || !list.length) return;
+    const files = Array.from(list);
     e.target.value = '';
+    await processBulkFiles(files);
   };
 
   const handleConfirmBulkImport = () => {
@@ -413,7 +448,11 @@ export const CapturaRapida: React.FC<CapturaRapidaProps> = ({
     const nuevos = validBulkRows.map((row) => bulkRowToComprobante(row, config));
     onImportBulk(nuevos);
     setBulkText('');
-    onNotify(`Se importaron ${nuevos.length} comprobante(s) a la Bandeja.`, 'success');
+    setUploadedBulkRows([]);
+    onNotify(
+      `Se importaron ${nuevos.length} comprobante(s) (${bulkSummary.unidades} unid. · S/ ${formatFixed(bulkSummary.monto)}) a la Bandeja.`,
+      'success'
+    );
   };
 
   const rucCheck = tipoDocCliente === '6' && numeroDocCliente.trim() ? validarRucPeru(numeroDocCliente) : null;
@@ -1074,19 +1113,36 @@ export const CapturaRapida: React.FC<CapturaRapidaProps> = ({
           </div>
         </form>
       ) : (
-        <div className="fs-card p-6 space-y-5">
+        <div
+          className="fs-card p-6 space-y-5"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={async (e) => {
+            e.preventDefault();
+            const extracted = await extractFilesFromDataTransfer(e.dataTransfer);
+            await processBulkFiles(extracted.map((x) => x.file));
+          }}
+        >
+          <input
+            ref={bulkFolderInputRef}
+            type="file"
+            multiple
+            onChange={handleUploadSpreadsheet}
+            className="hidden"
+            {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+          />
+
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h3 className="text-base font-bold text-[var(--text-primary)] flex items-center gap-2">
                 <FileSpreadsheet className="w-5 h-5" style={{ color: 'var(--sage-text)' }} />
-                Importación Masiva (Pegar de Excel / Texto / Subir .xlsx)
+                Importación Masiva Universal (Excel Multi-Hoja, CSV, PDF o Carpeta)
               </h3>
               <p className="text-xs text-[var(--text-secondary)] mt-1">
-                Formato por línea: <code className="font-mono-num">Fecha | Nota | Tipo(F/B) | RUC/DNI/VARIOS | Cliente | Descripción | Monto</code>
+                Reconoce automáticamente cualquier orden de columnas, todas las hojas de Excel y todas las páginas de tus PDFs con suma exacta de cantidades e importes.
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
@@ -1100,59 +1156,91 @@ export const CapturaRapida: React.FC<CapturaRapidaProps> = ({
               </button>
               <label className="cursor-pointer px-3.5 py-2 rounded-xl fs-pill-sage text-xs font-bold flex items-center gap-1.5">
                 <Upload className="w-4 h-4" />
-                Subir Excel / CSV
+                {bulkLoading ? 'Leyendo...' : 'Subir Excel / CSV / PDF'}
                 <input
                   type="file"
-                  accept=".xlsx,.xls,.csv,.txt"
+                  multiple
+                  accept=".xlsx,.xls,.csv,.txt,.pdf,.xml"
                   onChange={handleUploadSpreadsheet}
                   className="hidden"
                 />
               </label>
+              <button
+                type="button"
+                onClick={() => bulkFolderInputRef.current?.click()}
+                className="cursor-pointer px-3.5 py-2 rounded-xl fs-btn-soft text-xs font-bold flex items-center gap-1.5"
+              >
+                <FolderUp className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
+                Subir Carpeta
+              </button>
+              {(uploadedBulkRows.length > 0 || bulkText.trim().length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUploadedBulkRows([]);
+                    setBulkText('');
+                  }}
+                  className="cursor-pointer px-3 py-2 rounded-xl fs-pill-rose text-xs font-bold"
+                >
+                  Limpiar
+                </button>
+              )}
             </div>
           </div>
 
           <textarea
-            rows={7}
+            rows={5}
             value={bulkText}
             onChange={(e) => setBulkText(e.target.value)}
-            placeholder="Pega aquí las filas desde Excel o ingresa una línea por comprobante..."
+            placeholder="También puedes arrastrar archivos/carpetas aquí o pegar filas directo desde Excel..."
             className="fs-input w-full p-4 text-xs font-mono-num"
           />
 
           {bulkParsed.length > 0 && (
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[var(--text-primary)]">
-                  Vista previa: {validBulkRows.length} válidas de {bulkParsed.length} filas (IGV {config.tasaIgvDefecto}%)
-                </span>
+              <div className="fs-inset p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <span className="font-bold text-[var(--text-primary)]">
+                    Filas válidas: <strong>{validBulkRows.length}</strong> de {bulkParsed.length}
+                  </span>
+                  <span className="font-mono-num font-bold" style={{ color: 'var(--accent-text)' }}>
+                    Total Unidades: {formatFixed(bulkSummary.unidades)}
+                  </span>
+                  <span className="font-mono-num font-extrabold text-sm" style={{ color: 'var(--sage-text)' }}>
+                    Suma Total: S/ {formatFixed(bulkSummary.monto, 2)}
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={handleConfirmBulkImport}
                   disabled={!validBulkRows.length}
-                  className="fs-btn-sage px-4 py-2 text-xs"
+                  className="fs-btn-sage px-4 py-2 text-xs font-bold"
                 >
-                  Importar {validBulkRows.length} Comprobantes
+                  Importar {validBulkRows.length} Comprobantes (S/ {formatFixed(bulkSummary.monto)})
                 </button>
               </div>
 
-              <div className="overflow-x-auto border border-[var(--border-soft)] rounded-xl">
+              <div className="overflow-x-auto max-h-[460px] border border-[var(--border-soft)] rounded-xl">
                 <table className="w-full text-xs text-left">
-                  <thead className="bg-[var(--bg-inset)] text-[var(--text-muted)] uppercase">
+                  <thead className="bg-[var(--bg-inset)] text-[var(--text-muted)] uppercase sticky top-0">
                     <tr>
+                      <th className="p-2.5">#</th>
                       <th className="p-2.5">Fecha</th>
-                      <th className="p-2.5">Nota</th>
+                      <th className="p-2.5">Nota / Recibo</th>
                       <th className="p-2.5">Tipo</th>
                       <th className="p-2.5">Cliente</th>
+                      <th className="p-2.5 text-center">Cant.</th>
                       <th className="p-2.5">Descripción</th>
-                      <th className="p-2.5 text-right">Monto</th>
+                      <th className="p-2.5 text-right">Monto Total</th>
                       <th className="p-2.5">Estado</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-soft)]">
-                    {bulkParsed.map((row) => (
-                      <tr key={row.lineNumber}>
-                        <td className="p-2.5 font-mono-num">{row.fechaConsumo}</td>
-                        <td className="p-2.5 font-mono-num font-bold" style={{ color: 'var(--accent-text)' }}>
+                    {bulkParsed.slice(0, 300).map((row, idx) => (
+                      <tr key={`${row.lineNumber}_${idx}`}>
+                        <td className="p-2.5 font-mono-num text-[var(--text-muted)]">{idx + 1}</td>
+                        <td className="p-2.5 font-mono-num whitespace-nowrap">{row.fechaConsumo}</td>
+                        <td className="p-2.5 font-mono-num font-bold whitespace-nowrap" style={{ color: 'var(--accent-text)' }}>
                           {row.notaInterna}
                         </td>
                         <td className="p-2.5">{row.tipoComprobante === '01' ? 'FACTURA' : 'BOLETA'}</td>
@@ -1160,11 +1248,14 @@ export const CapturaRapida: React.FC<CapturaRapidaProps> = ({
                           <span className="font-mono-num text-[var(--text-muted)] mr-1.5">{row.numeroDocCliente}</span>
                           {row.razonSocialCliente}
                         </td>
-                        <td className="p-2.5 text-[var(--text-secondary)]">{row.descripcion}</td>
-                        <td className="p-2.5 text-right font-mono-num font-bold" style={{ color: 'var(--sage-text)' }}>
+                        <td className="p-2.5 text-center font-mono-num font-bold">{row.cantidad}</td>
+                        <td className="p-2.5 text-[var(--text-secondary)] max-w-xs truncate" title={row.descripcion}>
+                          {row.descripcion}
+                        </td>
+                        <td className="p-2.5 text-right font-mono-num font-bold whitespace-nowrap" style={{ color: 'var(--sage-text)' }}>
                           S/ {formatFixed(row.monto, 2)}
                         </td>
-                        <td className="p-2.5">
+                        <td className="p-2.5 whitespace-nowrap">
                           {row.error ? (
                             <span style={{ color: 'var(--rose-text)' }}>{row.error}</span>
                           ) : (
@@ -1178,6 +1269,11 @@ export const CapturaRapida: React.FC<CapturaRapidaProps> = ({
                   </tbody>
                 </table>
               </div>
+              {bulkParsed.length > 300 && (
+                <p className="text-[11px] text-[var(--text-muted)] text-center">
+                  Mostrando las primeras 300 filas en vista previa; al importar se cargarán las {validBulkRows.length} filas completas.
+                </p>
+              )}
             </div>
           )}
         </div>

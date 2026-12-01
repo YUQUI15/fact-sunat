@@ -100,7 +100,10 @@ export default function App() {
   const quickStats = useMemo(() => {
     const activos = comprobantes.filter((c) => c.estado !== 'ANULADO');
     const pendientes = activos.filter((c) => c.estado === 'PENDIENTE' || c.estado === 'EN_PROCESO').length;
-    const total = activos.reduce((acc, r) => roundSunat(acc + calculateComprobante(r).importeTotal, 2), 0);
+    const total = activos.reduce((acc, r) => {
+      const sign = r.tipoComprobante === '07' ? -1 : 1;
+      return roundSunat(acc + sign * calculateComprobante(r).importeTotal, 2);
+    }, 0);
     return { totalDocs: activos.length, pendientes, total };
   }, [comprobantes]);
 
@@ -230,8 +233,8 @@ export default function App() {
     workflowNav.find((n) => n.id === activeTab) ||
     (activeTab === 'SEE_PENA'
       ? {
-          label: 'SEE Exclusivo · Peña Show',
-          sub: 'Sistema de Emisión Electrónica, Salón POS, Agencias Turísticas, Tickets 80mm y Cierre de Función',
+          label: 'SEE Directo · Facturación Electrónica',
+          sub: 'Adaptador de Excel/PDF a Plantilla Oficial, Firma Digital .p12, Pruebas BETA, Cola sendBill y Bajas',
         }
       : activeTab === 'GUIA'
         ? { label: 'Guía Operativa y S.O.S.', sub: 'Procedimiento oficial paso a paso y resolución de incidencias SUNAT' }
@@ -328,8 +331,8 @@ export default function App() {
           >
             <Music className="w-4 h-4 shrink-0" style={{ color: 'var(--peach-text)' }} />
             <div className="min-w-0 flex-1">
-              <div className="text-xs font-extrabold truncate">SEE Peña Show</div>
-              <div className="text-[10px] opacity-80 truncate">Salón POS, Agencias & 80mm</div>
+              <div className="text-xs font-extrabold truncate">SEE Directo (.p12)</div>
+              <div className="text-[10px] opacity-80 truncate">Plantilla, Beta & sendBill</div>
             </div>
             {mesasActivasPena > 0 && (
               <span className="text-[10px] px-1.5 py-0.5 rounded-full fs-pill-sage font-mono-num font-bold">

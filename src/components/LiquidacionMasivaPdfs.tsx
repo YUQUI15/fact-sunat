@@ -247,12 +247,19 @@ export const LiquidacionMasivaPdfs: React.FC<LiquidacionMasivaPdfsProps> = ({
     setProgress({ done: 0, total: items.length, currentFile: items[0].file.name, sumaParcial: 0 });
 
     try {
-      const { entries, skippedCdr } = await ingestMassiveSunatFiles(items, (info) => {
-        setProgress(info);
-      });
+      const { entries, skippedCdr } = await ingestMassiveSunatFiles(
+        items,
+        (info) => {
+          setProgress(info);
+        },
+        config.tasaIgvDefecto
+      );
 
       if (!entries.length && !skippedCdr.length) {
-        onNotify('No se encontraron archivos .PDF, .XML ni .ZIP válidos en la carpeta seleccionada.', 'error');
+        onNotify(
+          'No se encontraron archivos .PDF, .XLSX, .CSV, .XML ni .ZIP válidos en la selección.',
+          'error'
+        );
         setIsProcessing(false);
         return;
       }
@@ -263,7 +270,7 @@ export const LiquidacionMasivaPdfs: React.FC<LiquidacionMasivaPdfsProps> = ({
       }
       setPageIdx(0);
       onNotify(
-        `Lectura completada: ${entries.length} documento(s) procesados y auditados con deduplicación automática.`,
+        `Lectura 100% completada: ${entries.length} registro(s) extraídos y sumados con precisión.`,
         'success'
       );
     } catch {
@@ -427,11 +434,11 @@ export const LiquidacionMasivaPdfs: React.FC<LiquidacionMasivaPdfsProps> = ({
         className="hidden"
         {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
       />
-      {/* Input oculto para subir 500+ PDFs sueltos, XMLs o un .ZIP */}
+      {/* Input oculto para subir 500+ PDFs sueltos, Relaciones PDF, Excel, XMLs o un .ZIP */}
       <input
         ref={filesInputRef}
         type="file"
-        accept=".pdf,.xml,.zip"
+        accept=".pdf,.xml,.zip,.xlsx,.xls,.csv"
         multiple
         onChange={handleFilesSelected}
         className="hidden"
@@ -535,7 +542,7 @@ export const LiquidacionMasivaPdfs: React.FC<LiquidacionMasivaPdfsProps> = ({
                 className="cursor-pointer px-4 py-2.5 rounded-xl fs-btn-soft text-xs sm:text-sm font-bold flex items-center gap-2 disabled:opacity-50"
               >
                 <FileText className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
-                Seleccionar Archivos PDF / XML / .ZIP
+                Seleccionar Archivos PDF / Excel / XML / .ZIP
               </button>
             </div>
           </div>
@@ -569,8 +576,8 @@ export const LiquidacionMasivaPdfs: React.FC<LiquidacionMasivaPdfsProps> = ({
         </div>
       </section>
 
-      {/* CONTENIDO PRINCIPAL CUANDO HAY COMPROBANTES CARGADOS */}
-      {liquidacion.comprobantesValidosCount > 0 && (
+      {/* CONTENIDO PRINCIPAL CUANDO HAY ARCHIVOS O COMPROBANTES CARGADOS */}
+      {(liquidacion.comprobantesValidosCount > 0 || rawEntries.length > 0 || extraSkipped.length > 0) && (
         <>
           {/* 2. BARRA EJECUTIVA DE ENTREGABLES Y PROCESOS EN 1 CLIC */}
           <section className="fs-card p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4">

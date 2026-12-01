@@ -3,18 +3,33 @@ import { roundSunat } from './sunatMath';
 
 export interface ParsedSunatItem {
   cantidad: number;
+  unidadesReales: number; // Si Cantidad=1 pero glosa dice "4 CENAS ...", unidadesReales=4
   unidad: string;
+  codigo?: string;
   descripcion: string;
-  valorUnitario: number; // Sin IGV tal como imprime SUNAT SEE-SOL
-  precioUnitarioConIgv: number; // Calculado con la tasa detectada del PDF
+  valorUnitario: number; // Sin IGV
+  precioUnitarioConIgv: number; // Con IGV
   totalLineaEstimado: number;
-  fechaServicioItem?: string; // YYYY-MM-DD si se detecta "(SERVICIO 24 DE OCTUBRE DEL 2026)"
+  fechaServicioItem?: string; // YYYY-MM-DD si se detecta en la descripción
   rawLine: string;
+}
+
+export interface PdfPositionedCell {
+  x: number;
+  str: string;
+}
+
+export interface PdfVisualRow {
+  page: number;
+  y: number;
+  cells: PdfPositionedCell[];
+  text: string;
 }
 
 export interface ParsedSunatPdf {
   fileName: string;
   relativePath?: string;
+  numPages?: number;
   tipoComprobante?: TipoComprobante;
   serie?: string;
   numero?: string;
@@ -38,11 +53,15 @@ export interface ParsedSunatPdf {
   igv?: number;
   total?: number;
   tasaIgvDetectada?: number; // ej. 18, 10.5, 10, 0
+  cantidadItemsFacturados?: number; // Suma de columna Cantidad de ítems
+  unidadesServicioDetectadas?: number; // Suma real de unidades/pax/cenas
   docModificado?: string; // ej. E001-001509 cuando es Nota de Crédito/Débito
   motivoNota?: string;
   observacion?: string;
   items: ParsedSunatItem[];
   esOficialSunat: boolean;
+  esRelacionMultipagina?: boolean;
+  visualRows?: PdfVisualRow[];
   rawTextPreview: string;
   fullText: string;
 }
@@ -69,7 +88,7 @@ export function extractServiceDateFromText(text: string): string | undefined {
 
   // Patrón 1: "SERVICIO 24 DE OCTUBRE DEL 2026" o "24 DE OCTUBRE DE 2024"
   const mText = upper.match(
-    /\b(\d{1,2})\s+DE\s+(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SETIEMBRE|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE)\s+(?:DEL?|DE\s+EL)?\s*(20\d{2})\b/
+    /\b(\d{1,2})\s+DE\s+(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SETIEMBRE|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE)\s+(?:DEL?|DE\s+EL)?\s*(19\d{2}|20\d{2})\b/
   );
   if (mText) {
     const dd = mText[1].padStart(2, '0');
@@ -78,66 +97,132 @@ export function extractServiceDateFromText(text: string): string | undefined {
     if (mm) return `${yyyy}-${mm}-${dd}`;
   }
 
-  // Patrón 2: "[Ref. ... - 2026-10-24]" o "SERVICIO 24/10/2026"
+  // Patrón 2: "[Ref. ... - 2026-10-24]" o "SERVICIO 2026-10-24"
   const mIso = upper.match(/(?:SERVICIO|CONSUMO|FECHA|REF\.?[^)\]]*?)\s*(20\d{2}-\d{2}-\d{2})/);
   if (mIso) return mIso[1];
 
-  const mSlash = upper.match(/(?:SERVICIO|CONSUMO)\s*[:\-]?\s*(\d{2})[\/\-](\d{2})[\/\-](20\d{2})/);
-  if (mSlash) return `${mSlash[3]}-${mSlash[2]}-${mSlash[1]}`;
+  const mSlash = upper.match(/(?:SERVICIO|CONSUMO)\s*[:\-]?\s*(\d{1,2})[\/\-](\d{1,2})[\/\-](20\d{2})/);
+  if (mSlash) {
+    return `${mSlash[3]}-${mSlash[2].padStart(2, '0')}-${mSlash[1].padStart(2, '0')}`;
+  }
 
   return undefined;
 }
 
-function parseLocalizedNumber(str?: string): number | undefined {
-  if (!str) return undefined;
-  const cleaned = str.replace(/[^\d.,]/g, '').replace(/,(?=\d{3}(?:\D|$))/g, '').replace(/,/g, '');
+/**
+ * Parsea números en formato peruano/internacional ("14,775.00", "1.250,50", "S/ 15.00", "13.5747").
+ */
+export function parseFlexibleNumber(str?: string | number | null): number | undefined {
+  if (str === null || str === undefined) return undefined;
+  if (typeof str === 'number') return Number.isFinite(str) ? str : undefined;
+  let cleaned = String(str)
+    .replace(/(?:S\/\.?|PEN|SOLES|US\$|USD|\$)/gi, '')
+    .trim();
+  if (!cleaned) return undefined;
+
+  const isNeg = cleaned.startsWith('-') || /^\(.*\)$/.test(cleaned);
+  cleaned = cleaned.replace(/[^\d.,]/g, '');
+  if (!cleaned) return undefined;
+
+  // Detectar si usa coma decimal europea/latina: ej. "1.250,00" o "150,50"
+  const lastComma = cleaned.lastIndexOf(',');
+  const lastDot = cleaned.lastIndexOf('.');
+  if (lastComma > lastDot) {
+    const decimalsAfterComma = cleaned.length - lastComma - 1;
+    if (decimalsAfterComma >= 1 && decimalsAfterComma <= 6 && (lastDot >= 0 || decimalsAfterComma !== 3)) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else {
+    cleaned = cleaned.replace(/,/g, '');
+  }
+
   const n = parseFloat(cleaned);
-  return Number.isFinite(n) ? n : undefined;
+  if (!Number.isFinite(n)) return undefined;
+  return isNeg ? -n : n;
 }
 
 /**
- * Extrae líneas de detalle (Cantidad, Unidad, Descripción, Valor Unitario) de texto SUNAT SEE-SOL y OSE/PSE,
- * reconstruyendo descripciones multilínea partidas en 2 o 3 renglones.
+ * Detecta unidades reales si la columna Cantidad fue 1.00 pero la descripción indica explícitamente "4 CENAS ...", "6 PAX ...", etc.
  */
-function extractSunatItems(lines: string[], tasaDecimal: number): ParsedSunatItem[] {
+export function inferUnidadesRealesFromDescripcion(cantidadCol: number, descripcion: string): number {
+  if (cantidadCol !== 1 || !descripcion) return cantidadCol;
+  const m = descripcion
+    .trim()
+    .match(/^(\d{1,4})\s+(?:CENAS?|ALMUERZOS?|DESAYUNOS?|MEN[ÚU]S?|PLATOS?|PAX|PASAJEROS?|PERSONAS?|ENTRADAS?|SERVICIOS?|UNIDADES?)\b/i);
+  if (m) {
+    const n = parseInt(m[1], 10);
+    if (Number.isFinite(n) && n >= 1 && n <= 2000) return n;
+  }
+  return cantidadCol;
+}
+
+const KNOWN_UNITS_REGEX =
+  /^(?:UNIDAD(?:ES)?|UNID\.?|UND\.?|NIU|ZZ|SERVICIO(?:S)?|SRV|GLOBAL|GLB|CAJA(?:S)?|CJ|PAQUETE(?:S)?|PK|KG|KGM|LT|LTR|GAL|GLL|HORA(?:S)?|HUR|DIA(?:S)?|DAY|MES(?:ES)?|MON|BOLSA|BG|BOTELLA|BO|PLATO|MENU|PORCION|PAR|DOCENA|DZN|MTR|MTK|PZA|PIEZA|KIT|SET|U)$/i;
+
+/**
+ * Extrae líneas de detalle (Cantidad, Unidad, Descripción, Valor/Precio Unitario) de comprobantes SUNAT SEE-SOL,
+ * Nubefact, Efact, Bizlinks, Alegra, Odoo y tickets 80mm, reconstruyendo descripciones multilínea completas.
+ */
+function extractSunatItems(
+  lines: string[],
+  tasaDecimal: number,
+  comprobanteTotal?: number
+): ParsedSunatItem[] {
   const items: ParsedSunatItem[] = [];
+
+  const headerTableStartRegex =
+    /\b(?:CANTIDAD|CANT\.?)\b.*\b(?:DESCRIPCI[ÓO]N|DETALLE|CONCEPTO)\b|\b(?:DESCRIPCI[ÓO]N|CONCEPTO)\b.*\b(?:CANT\.?|CANTIDAD|P\.?\s*UNIT|IMPORTE)\b/i;
+
   const skipHeaderRegex =
-    /^(?:CANTIDAD|CANT\.?|UNIDAD|U\.M\.|DESCRIPCI[ÓO]N|VALOR\s+UNITARIO|SUB\s*TOTAL|OP\.?\s*GRAVADA|I\.?G\.?V\.?|IMPORTE\s+TOTAL|SON:|FECHA|SE[ÑN]OR|RUC|DNI|TIPO\s+DE\s+MONEDA|FORMA\s+DE\s+PAGO|REPRESENTACI[ÓO]N|ESTABLECIMIENTO|OBSERVACI[ÓO]N)/i;
+    /^(?:ITEM\s+)?(?:CANTIDAD|CANT\.?|CODIGO|C[ÓO]D\.?|UNIDAD(?:\s+DE)?(?:\s+MEDIDA)?|U\.?M\.?|DESCRIPCI[ÓO]N|VALOR\s+UNITARIO|PRECIO\s+UNITARIO|P\.?\s*UNIT\.?|SUB\s*TOTAL|OP\.?\s*GRAVADA|I\.?G\.?V\.?|IMPORTE\s+TOTAL|FECHA\s+DE|SE[ÑN]OR|RUC\s*:|DNI\s*:|TIPO\s+DE\s+MONEDA|FORMA\s+DE\s+PAGO|ESTABLECIMIENTO|OBSERVACI[ÓO]N\s*:)/i;
 
   const stopItemsSectionRegex =
-    /^(?:VALOR\s+DE\s+VENTA\s+DE\s+OPERACIONES\s+GRATUITAS|SUB\s*TOTAL\s*VENTAS|ANTICIPOS\s*:|DESCUENTOS\s*:|VALOR\s+VENTA\s*:|OP\.?\s*GRAVADA|OP\.?\s*EXONERADA|OP\.?\s*INAFECTA|SON\s*:|IMPORTE\s+TOTAL|ESTA\s+ES\s+UNA\s+REPRESENTACI[ÓO]N)/i;
+    /^(?:VALOR\s+DE\s+VENTA\s+DE\s+OPERACIONES\s+GRATUITAS|SUB\s*TOTAL\s*VENTAS|OP\.?\s*GRAVADA(?:S)?\s*:?|OP\.?\s*EXONERADA(?:S)?\s*:?|OP\.?\s*INAFECTA(?:S)?\s*:?|ANTICIPOS\s*:|DESCUENTOS\s*:|VALOR\s+VENTA\s*:|SON\s*:|IMPORTE\s+TOTAL\s*:?|TOTAL\s+A\s+PAGAR|TOTAL\s+VENTA|ESTA\s+ES\s+UNA\s+REPRESENTACI[ÓO]N|REPRESENTACI[ÓO]N\s+IMPRESA|RESUMEN\s*:|HASH\s*:)/i;
 
-  // Patrón 1 (SUNAT Portal SEE-SOL clásico):
-  // "10.00 UNIDAD SERVICIO DE ATENCION 4.24" o "5.00 NIU PRODUCTO X 4.2373 0.00"
-  const solLineRegex =
-    /^(\d+(?:[.,]\d{1,4})?)\s+([A-ZÁÉÍÓÚÑ0-9./]{2,16})\s+(.+?)\s+(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10})(?:\s+(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10}))?(?:\s+(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10}))?\s*$/i;
+  const numToken = `(?:S\\/\\.?|US\\$|\\$)?\\s*(?:\\d{1,3}(?:,\\d{3})+\\.\\d{2,10}|\\d+\\.\\d{2,10})`;
 
-  // Patrón 2 (algunos PSE/Nubefact donde primero viene código/ítem):
-  // "1 10.00 ZZ DESCRIPCION 4.2373 42.37"
-  const indexedLineRegex =
-    /^\d{1,3}\s+(\d+(?:[.,]\d{1,4})?)\s+([A-ZÁÉÍÓÚÑ0-9./]{2,16})\s+(.+?)\s+(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10})(?:\s+(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10}))?\s*$/i;
+  // Patrón A (SUNAT SEE-SOL y OSE clásico, soporta de 1 hasta 5 columnas numéricas al final):
+  // "[Idx?] [Cant] [Unidad] [Codigo?] [Descripcion] [Num1] [Num2?] [Num3?] [Num4?] [Num5?]"
+  const solFlexRegex = new RegExp(
+    `^(?:\\d{1,3}\\s+)?(\\d+(?:[.,]\\d{1,4})?)\\s+([A-ZÁÉÍÓÚÑ0-9./-]{1,16})\\s+(.+?)\\s+(${numToken})(?:\\s+(${numToken}))?(?:\\s+(${numToken}))?(?:\\s+(${numToken}))?(?:\\s+(${numToken}))?\\s*$`,
+    'i'
+  );
 
-  // Patrón 3 (OCR donde descripción parte la línea antes de los importes):
-  // Línea A: "1.00 UNIDAD 1 CENA CONDUCTOR..." -> Línea B: "DE OCTUBRE DEL 2026)" -> Línea C: "13.574 0.00"
+  // Patrón B (Código alfanumérico primero: "COD-01 4.00 NIU DESCRIPCION 22.62 100.00")
+  const codeFirstRegex = new RegExp(
+    `^([A-Z0-9][A-Z0-9._-]{1,18})\\s+(\\d+(?:[.,]\\d{1,4})?)\\s+([A-ZÁÉÍÓÚÑ0-9./]{1,14})\\s+(.+?)\\s+(${numToken})(?:\\s+(${numToken}))?(?:\\s+(${numToken}))?(?:\\s+(${numToken}))?\\s*$`,
+    'i'
+  );
+
+  // Patrón C (Descripción primero, luego Cantidad, P.Unit y Total: "[Idx?] [Descripcion] [Cant] [Unidad?] [P.Unit] [Total]")
+  const descFirstRegex = new RegExp(
+    `^(?:\\d{1,3}\\s+)?([A-ZÁÉÍÓÚÑ][^\\d]{3,}?.*?)\\s+(\\d+(?:\\.\\d{1,4})?)(?:\\s+([A-Z]{2,10}))?\\s+(${numToken})\\s+(${numToken})\\s*$`,
+    'i'
+  );
+
+  // Pre-fusión para OCR donde "1.00 UNIDAD DESCRIPCION..." quedó arriba y "13.574 0.00" quedó abajo
   const startItemWithoutPriceRegex =
-    /^(\d+(?:[.,]\d{1,4})?)\s+(UNIDAD|NIU|ZZ|SERVICIO|GLOBAL|CAJA|PAQUETE|KG|LT|GAL|HORA|DIA|MES|BOLSA|BOTELLA|PLATO|MENU|PORCION)\s+(.+)$/i;
-  const trailingPricesOnlyRegex =
-    /^(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10})(?:\s+(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10}))?(?:\s+(\d{1,3}(?:,\d{3})*\.\d{2,10}|\d+\.\d{2,10}))?\s*$/;
+    /^(\d+(?:[.,]\d{1,4})?)\s+(UNIDAD(?:ES)?|UNID\.?|NIU|ZZ|SERVICIO|GLOBAL|CAJA|PAQUETE|KG|LT|GAL|HORA|DIA|MES|BOLSA|BOTELLA|PLATO|MENU|PORCION)\s+(.+)$/i;
+  const trailingPricesOnlyRegex = new RegExp(
+    `^(${numToken})(?:\\s+(${numToken}))?(?:\\s+(${numToken}))?(?:\\s+(${numToken}))?\\s*$`,
+    'i'
+  );
 
-  // Pre-normalizar bloques partidos tipo OCR (cuando el precio quedó en línea suelta abajo)
   const mergedLines: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const cur = lines[i].trim();
     if (!cur) continue;
-    if (!solLineRegex.test(cur) && !indexedLineRegex.test(cur) && startItemWithoutPriceRegex.test(cur)) {
+    if (!solFlexRegex.test(cur) && !codeFirstRegex.test(cur) && startItemWithoutPriceRegex.test(cur)) {
       let combined = cur;
       let j = i + 1;
       let consumed = false;
-      while (j < lines.length && j <= i + 4) {
+      while (j < lines.length && j <= i + 5) {
         const nxt = lines[j].trim();
         if (!nxt || stopItemsSectionRegex.test(nxt)) break;
         combined = `${combined} ${nxt}`;
-        if (trailingPricesOnlyRegex.test(nxt) || solLineRegex.test(combined)) {
+        if (trailingPricesOnlyRegex.test(nxt) || solFlexRegex.test(combined)) {
           consumed = true;
           i = j;
           break;
@@ -150,11 +235,18 @@ function extractSunatItems(lines: string[], tasaDecimal: number): ParsedSunatIte
     }
   }
 
+  let seenTableHeader = false;
   let canAppendContinuation = false;
 
   for (const rawLine of mergedLines) {
     const line = rawLine.trim();
     if (!line) continue;
+
+    if (headerTableStartRegex.test(line)) {
+      seenTableHeader = true;
+      canAppendContinuation = false;
+      continue;
+    }
 
     if (stopItemsSectionRegex.test(line)) {
       canAppendContinuation = false;
@@ -165,26 +257,64 @@ function extractSunatItems(lines: string[], tasaDecimal: number): ParsedSunatIte
       canAppendContinuation = false;
       continue;
     }
-    if (/(?:SUB\s*TOTAL|OP\.?\s*GRAVADA|IMPORTE\s+TOTAL|TOTAL\s+VENTA|DESCUENTOS\s+TOTALES|ANTICIPOS|OTROS\s+CARGOS|ICBPER\s*:|MONTO\s+DE\s+REDONDEO|OTROS\s+TRIBUTOS)/i.test(line)) {
+
+    if (
+      /(?:SUB\s*TOTAL|OP\.?\s*GRAVADA|IMPORTE\s+TOTAL|TOTAL\s+VENTA|TOTAL\s+A\s+PAGAR|DESCUENTOS\s+TOTALES|ANTICIPOS\s*:|OTROS\s+CARGOS\s*:|ICBPER\s*:|MONTO\s+DE\s+REDONDEO|OTROS\s+TRIBUTOS)/i.test(
+        line
+      )
+    ) {
       canAppendContinuation = false;
       continue;
     }
 
-    const m1 = line.length >= 8 ? line.match(solLineRegex) : null;
-    const m2 = !m1 && line.length >= 8 ? line.match(indexedLineRegex) : null;
-    const m = m1 || m2;
+    let cantidad: number | undefined;
+    let unidad = 'NIU';
+    let codigo: string | undefined;
+    let descripcion = '';
+    let nums: number[] = [];
 
-    if (!m) {
-      // Si venimos inmediatamente después de un ítem (ej. "DE OCTUBRE DEL 2026)"), anexar a la descripción anterior
+    const mSol = line.length >= 8 ? line.match(solFlexRegex) : null;
+    if (mSol && (KNOWN_UNITS_REGEX.test(mSol[2]) || seenTableHeader)) {
+      cantidad = parseFlexibleNumber(mSol[1]);
+      unidad = mSol[2].toUpperCase();
+      descripcion = mSol[3].trim();
+      nums = [mSol[4], mSol[5], mSol[6], mSol[7], mSol[8]]
+        .map((x) => parseFlexibleNumber(x))
+        .filter((x): x is number => x !== undefined);
+    } else {
+      const mCode = line.length >= 10 ? line.match(codeFirstRegex) : null;
+      if (mCode && KNOWN_UNITS_REGEX.test(mCode[3])) {
+        codigo = mCode[1];
+        cantidad = parseFlexibleNumber(mCode[2]);
+        unidad = mCode[3].toUpperCase();
+        descripcion = mCode[4].trim();
+        nums = [mCode[5], mCode[6], mCode[7], mCode[8]]
+          .map((x) => parseFlexibleNumber(x))
+          .filter((x): x is number => x !== undefined);
+      } else if (seenTableHeader) {
+        const mDesc = line.match(descFirstRegex);
+        if (mDesc && (!mDesc[3] || KNOWN_UNITS_REGEX.test(mDesc[3]))) {
+          descripcion = mDesc[1].trim();
+          cantidad = parseFlexibleNumber(mDesc[2]);
+          unidad = (mDesc[3] || 'NIU').toUpperCase();
+          nums = [mDesc[4], mDesc[5]]
+            .map((x) => parseFlexibleNumber(x))
+            .filter((x): x is number => x !== undefined);
+        }
+      }
+    }
+
+    if (!cantidad || cantidad <= 0 || cantidad > 100_000 || nums.length === 0 || descripcion.length < 2 || /^\d{2}\/\d{2}\/\d{4}/.test(line)) {
       if (
         canAppendContinuation &&
         items.length > 0 &&
         line.length >= 2 &&
-        line.length <= 120 &&
-        !/^(?:RUC|FECHA|PAGINA|PÁGINA|\d{2}\/\d{2}\/\d{4})/i.test(line)
+        line.length <= 160 &&
+        !/^(?:RUC\s*:|FECHA\s+DE|PAGINA\s+\d|PÁGINA\s+\d|\d{2}\/\d{2}\/\d{4}\s*$)/i.test(line)
       ) {
         const last = items[items.length - 1];
         last.descripcion = `${last.descripcion} ${line}`.replace(/\s+/g, ' ').trim();
+        last.unidadesReales = inferUnidadesRealesFromDescripcion(last.cantidad, last.descripcion);
         last.fechaServicioItem = extractServiceDateFromText(last.descripcion) || last.fechaServicioItem;
       } else {
         canAppendContinuation = false;
@@ -192,35 +322,60 @@ function extractSunatItems(lines: string[], tasaDecimal: number): ParsedSunatIte
       continue;
     }
 
-    const cantidad = parseLocalizedNumber(m[1]);
-    const unidad = (m[2] || 'ZZ').toUpperCase();
-    const descripcion = (m[3] || '').trim();
-    const n1 = parseLocalizedNumber(m[4]);
-    const n2 = parseLocalizedNumber(m[5]);
-    const n3 = parseLocalizedNumber(m[6]);
+    // Determinar inteligentemente si nums[0] es Valor Unitario (sin IGV) o Precio Unitario (con IGV)
+    const firstPositive = nums.find((n) => n > 0) ?? nums[0];
+    const lastPositive = [...nums].reverse().find((n) => n > 0) ?? firstPositive;
 
-    if (!cantidad || cantidad <= 0 || !n1 || n1 <= 0 || descripcion.length < 2) {
-      canAppendContinuation = false;
-      continue;
-    }
-    // Evitar confundir una fecha "18/11/2026" o número de RUC con cantidad
-    if (cantidad > 100_000 || /^\d{2}\/\d{2}\/\d{4}/.test(line)) {
-      canAppendContinuation = false;
-      continue;
+    let valorUnitario = firstPositive;
+    let precioUnitarioConIgv = roundSunat(valorUnitario * (1 + tasaDecimal), 4);
+    let totalLineaEstimado = roundSunat(precioUnitarioConIgv * cantidad, 2);
+
+    // Si en el PDF vienen tanto V.U. como P.U. y Total (ej. [22.62, 25.00, 100.00]) o el precio impreso ya incluye IGV:
+    if (nums.length >= 2 && lastPositive > 0) {
+      // Caso PSE donde imprimen [P.Unit con IGV, Total con IGV]: ej. cant=4, nums=[25.00, 100.00]
+      if (
+        Math.abs(firstPositive * cantidad - lastPositive) <= 0.06 &&
+        comprobanteTotal !== undefined &&
+        Math.abs(lastPositive - comprobanteTotal) <= 0.06
+      ) {
+        precioUnitarioConIgv = firstPositive;
+        valorUnitario = tasaDecimal > 0 ? roundSunat(precioUnitarioConIgv / (1 + tasaDecimal), 6) : precioUnitarioConIgv;
+        totalLineaEstimado = roundSunat(lastPositive, 2);
+      } else if (
+        // Caso SUNAT SOL: [13.574, 0.00] donde el segundo número es ICBPER = 0.00
+        nums.length === 2 &&
+        nums[1] === 0
+      ) {
+        valorUnitario = nums[0];
+        precioUnitarioConIgv = roundSunat(valorUnitario * (1 + tasaDecimal), 4);
+        totalLineaEstimado = roundSunat(precioUnitarioConIgv * cantidad, 2);
+      } else if (Math.abs(lastPositive - valorUnitario * cantidad) <= Math.max(1.5, lastPositive * 0.08)) {
+        // Última columna es Valor Venta de línea (sin IGV)
+        totalLineaEstimado = roundSunat(lastPositive * (1 + tasaDecimal), 2);
+      } else if (Math.abs(lastPositive - precioUnitarioConIgv * cantidad) <= Math.max(1.5, lastPositive * 0.08)) {
+        // Última columna ya es Total de línea (con IGV)
+        totalLineaEstimado = roundSunat(lastPositive, 2);
+      }
+    } else if (
+      nums.length === 1 &&
+      comprobanteTotal !== undefined &&
+      tasaDecimal > 0 &&
+      Math.abs(firstPositive * cantidad - comprobanteTotal) <= 0.05 &&
+      Math.abs(firstPositive * cantidad * (1 + tasaDecimal) - comprobanteTotal) > 0.5
+    ) {
+      // Un único precio en ticket térmico que ya incluye IGV
+      precioUnitarioConIgv = firstPositive;
+      valorUnitario = roundSunat(precioUnitarioConIgv / (1 + tasaDecimal), 6);
+      totalLineaEstimado = roundSunat(firstPositive * cantidad, 2);
     }
 
-    const valorUnitario = n1;
-    const precioUnitarioConIgv = roundSunat(valorUnitario * (1 + tasaDecimal), 4);
-    const totalLineaEstimado =
-      n3 && n3 > 0 && Math.abs(n3 - valorUnitario * cantidad) < Math.max(2, n3 * 0.25)
-        ? roundSunat(n3 * (1 + tasaDecimal), 2)
-        : n2 && n2 > 0 && Math.abs(n2 - valorUnitario * cantidad) < Math.max(1, n2 * 0.25)
-          ? roundSunat(n2 * (1 + tasaDecimal), 2)
-          : roundSunat(valorUnitario * cantidad * (1 + tasaDecimal), 2);
+    const unidadesReales = inferUnidadesRealesFromDescripcion(cantidad, descripcion);
 
     items.push({
       cantidad,
+      unidadesReales,
       unidad,
+      codigo,
       descripcion,
       valorUnitario,
       precioUnitarioConIgv,
@@ -257,11 +412,34 @@ function extractSerieNumeroFromFileName(fileName: string): { serie: string; nume
   return null;
 }
 
+function matchLabeledAmount(normalized: string, labelPattern: string): number | undefined {
+  const re = new RegExp(
+    `(?:${labelPattern})\\s*(?:\\([\\d.,%\\s]+\\))?\\s*(?:SOLES|PEN|D[ÓO]LARES|USD)?\\s*[:\\-]?\\s*(?:S\\/\\.?|US\\$|\\$|PEN|USD)?\\s*([\\d,]+\\.\\d{2}|\\d{1,3}(?:\\.\\d{3})+,\\d{2})`,
+    'im'
+  );
+  const m = normalized.match(re);
+  if (m) return parseFlexibleNumber(m[1]);
+
+  // Fallback si el monto saltó a la línea inmediatamente siguiente (típico en tickets 80mm o cajas estrechas)
+  const reMultiline = new RegExp(
+    `(?:${labelPattern})\\s*[:\\-]?\\s*\\n\\s*(?:S\\/\\.?|US\\$|\\$)?\\s*([\\d,]+\\.\\d{2})`,
+    'im'
+  );
+  const m2 = normalized.match(reMultiline);
+  return m2 ? parseFlexibleNumber(m2[1]) : undefined;
+}
+
 /**
- * Extrae metadatos e ítems de un comprobante electrónico peruano (Portal SUNAT SOL, Nubefact, OSE/PSE)
- * a partir del texto plano del PDF y el nombre de archivo.
+ * Extrae metadatos e ítems de un comprobante electrónico peruano (Portal SUNAT SOL, Nubefact, OSE/PSE, Ticket 80mm)
+ * o identifica si el PDF es una Relación/Listado multipágina de registros.
  */
-export function parseSunatText(rawText: string, fileName: string, relativePath?: string): ParsedSunatPdf {
+export function parseSunatText(
+  rawText: string,
+  fileName: string,
+  relativePath?: string,
+  visualRows?: PdfVisualRow[],
+  numPages?: number
+): ParsedSunatPdf {
   const rawLines = rawText
     .replace(/\r/g, '\n')
     .split('\n')
@@ -270,35 +448,45 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
   const normalized = rawLines.join('\n');
   const upper = normalized.toUpperCase();
 
+  // Detectar si es un PDF de Relación / Listado de facturación (como el de 14 páginas / 262 registros)
+  const esRelacionMultipagina =
+    /RELACI[ÓO]N\s+DE\s+DESCRIPCIONES\s+PARA\s+FACTURACI[ÓO]N|LISTADO\s+COMPLETO\s+LISTO\s+PARA\s+(?:COPIAR|EMISI[ÓO]N)|DESCRIPCI[ÓO]N\s+PARA\s+SUNAT\s*\(COPIAR/i.test(
+      upper
+    );
+
   // 1. Tipo de comprobante
   let tipoComprobante: TipoComprobante | undefined;
-  if (/NOTA\s+DE\s+CR[ÉE]DITO/.test(upper) || /PDF-NC|NOTA[_-\s]*CREDITO/i.test(fileName)) tipoComprobante = '07';
-  else if (/NOTA\s+DE\s+D[ÉE]BITO/.test(upper) || /PDF-ND|NOTA[_-\s]*DEBITO/i.test(fileName)) tipoComprobante = '08';
-  else if (/BOLETA\s+DE\s+VENTA/.test(upper) || /PDF-BOLETA|EB\d{2}|B\d{3}/i.test(fileName))
-    tipoComprobante = '03';
-  else if (/FACTURA\s+ELECTR[ÓO]NICA/.test(upper) || /PDF-FACTURA|PDF-DOC-E0|E0\d{2}|F\d{3}/i.test(fileName))
-    tipoComprobante = '01';
+  if (!esRelacionMultipagina) {
+    if (/NOTA\s+DE\s+CR[ÉE]DITO/.test(upper) || /PDF-NC|NOTA[_-\s]*CREDITO/i.test(fileName)) tipoComprobante = '07';
+    else if (/NOTA\s+DE\s+D[ÉE]BITO/.test(upper) || /PDF-ND|NOTA[_-\s]*DEBITO/i.test(fileName)) tipoComprobante = '08';
+    else if (/BOLETA\s+DE\s+VENTA/.test(upper) || /PDF-BOLETA|EB\d{2}|B\d{3}/i.test(fileName))
+      tipoComprobante = '03';
+    else if (/FACTURA\s+ELECTR[ÓO]NICA/.test(upper) || /PDF-FACTURA|PDF-DOC-E0|E0\d{2}|F\d{3}/i.test(fileName))
+      tipoComprobante = '01';
+  }
 
   // 2. Serie y Número (E001-123, EB01-456, F001-00000123, B001-000123, etc.)
   let serie: string | undefined;
   let numero: string | undefined;
-  const serieRegex = /\b([EFB][A-Z0-9]{3})\s*[-–]\s*(\d{1,8})\b/i;
-  const matchSerieText = normalized.match(serieRegex);
-  const parsedFromFile = extractSerieNumeroFromFileName(fileName);
+  if (!esRelacionMultipagina) {
+    const serieRegex = /\b([EFB][A-Z0-9]{3})\s*[-–]\s*0*(\d{1,8})\b/i;
+    const matchSerieText = normalized.match(serieRegex);
+    const parsedFromFile = extractSerieNumeroFromFileName(fileName);
 
-  if (matchSerieText) {
-    serie = matchSerieText[1].toUpperCase();
-    numero = matchSerieText[2].replace(/^0+/, '') || '0';
-  } else if (parsedFromFile) {
-    serie = parsedFromFile.serie;
-    numero = parsedFromFile.numero;
-  }
+    if (matchSerieText) {
+      serie = matchSerieText[1].toUpperCase();
+      numero = matchSerieText[2].replace(/^0+/, '') || '0';
+    } else if (parsedFromFile) {
+      serie = parsedFromFile.serie;
+      numero = parsedFromFile.numero;
+    }
 
-  if (serie && !tipoComprobante) {
-    if (serie.startsWith('EC') || serie.startsWith('FC') || serie.startsWith('BC')) tipoComprobante = '07';
-    else if (serie.startsWith('ED') || serie.startsWith('FD') || serie.startsWith('BD')) tipoComprobante = '08';
-    else if (serie.startsWith('EB') || serie.startsWith('B')) tipoComprobante = '03';
-    else if (serie.startsWith('E') || serie.startsWith('F')) tipoComprobante = '01';
+    if (serie && !tipoComprobante) {
+      if (serie.startsWith('EC') || serie.startsWith('FC') || serie.startsWith('BC')) tipoComprobante = '07';
+      else if (serie.startsWith('ED') || serie.startsWith('FD') || serie.startsWith('BD')) tipoComprobante = '08';
+      else if (serie.startsWith('EB') || serie.startsWith('B')) tipoComprobante = '03';
+      else if (serie.startsWith('E') || serie.startsWith('F')) tipoComprobante = '01';
+    }
   }
 
   const numeroInt = numero && /^\d+$/.test(numero) ? parseInt(numero, 10) : undefined;
@@ -308,7 +496,7 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
   let docModificado: string | undefined;
   let motivoNota: string | undefined;
   if (tipoComprobante === '07' || tipoComprobante === '08') {
-    const allSeriesMatches = Array.from(normalized.matchAll(/\b([EFB][A-Z0-9]{3})\s*[-–]\s*(\d{1,8})\b/gi));
+    const allSeriesMatches = Array.from(normalized.matchAll(/\b([EFB][A-Z0-9]{3})\s*[-–]\s*0*(\d{1,8})\b/gi));
     const otherDoc = allSeriesMatches.find((m) => {
       const s = m[1].toUpperCase();
       const n = m[2].replace(/^0+/, '') || '0';
@@ -324,9 +512,9 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
   // 3. Fecha de emisión (DD/MM/YYYY o YYYY-MM-DD)
   let fechaEmision: string | undefined;
   const fechaLabelMatch = normalized.match(
-    /Fecha\s+de\s+Emisi[óo]n\s*[:\-]?\s*(\d{2}[\/\-]\d{2}[\/\-]\d{4}|\d{4}-\d{2}-\d{2})/i
+    /Fecha\s+(?:de\s+)?Emisi[óo]n\s*[:\-]?\s*(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}-\d{2}-\d{2})/i
   );
-  const fechaAnyMatch = normalized.match(/\b(\d{2}\/\d{2}\/\d{4})\b/);
+  const fechaAnyMatch = !esRelacionMultipagina ? normalized.match(/\b(\d{2}\/\d{2}\/\d{4})\b/) : null;
   const rawDate = fechaLabelMatch?.[1] || fechaAnyMatch?.[1];
   if (rawDate) {
     if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
@@ -338,6 +526,7 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
   }
 
   // 4. RUC Emisor, Razón Social Emisor y Documento Cliente
+  const parsedFromFile = extractSerieNumeroFromFileName(fileName);
   const allRucs = Array.from(normalized.matchAll(/\b((?:10|15|16|17|20)\d{9})\b/g)).map((m) => m[1]);
   const rucEmisor = allRucs[0] || parsedFromFile?.rucFile;
 
@@ -357,7 +546,7 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
 
   let docCliente: string | undefined;
   const rucClienteMatch = normalized.match(
-    /(?:Se[ñn]or(?:\(es\))?|Cliente|Adquirente)[\s\S]{0,160}?(?:RUC|DNI|DOC\.?\s*IDENTIDAD)\s*[:\-]?\s*(\d{8,11})/i
+    /(?:Se[ñn]or(?:\(es\))?|Cliente|Adquirente|Raz[óo]n\s+Social)[\s\S]{0,180}?(?:RUC|DNI|DOC\.?\s*(?:DE\s+)?IDENTIDAD|NRO\.?\s*DOC\.?)\s*[:\-]?\s*(\d{8,11})/i
   );
   if (rucClienteMatch) {
     docCliente = rucClienteMatch[1];
@@ -366,7 +555,7 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
     if (distinctRuc) {
       docCliente = distinctRuc;
     } else {
-      const dniMatch = normalized.match(/\bDNI\s*[:\-]?\s*(\d{8})\b/i);
+      const dniMatch = normalized.match(/\b(?:DNI|DOC\.?\s*IDENTIDAD)\s*[:\-]?\s*(\d{8})\b/i);
       if (dniMatch) docCliente = dniMatch[1];
     }
   }
@@ -374,75 +563,79 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
   // 5. Razón Social del Cliente
   let razonSocialCliente: string | undefined;
   const clientMatch = normalized.match(
-    /(?:Se[ñn]or(?:\(es\))?|Adquirente|Cliente)\s*[:\-]\s*([^\n\r]{2,110})/i
+    /(?:Se[ñn]or(?:\(es\))?|Adquirente|Cliente|Denominaci[óo]n)\s*[:\-]\s*([^\n\r]{2,120})/i
   );
   if (clientMatch) {
     razonSocialCliente = clientMatch[1]
-      .replace(/(?:RUC|DNI|Fecha|Direcci[óo]n|Tipo\s+de\s+Moneda|Forma\s+de\s+pago|Gu[íi]a\s+de\s+Remisi[óo]n).*$/i, '')
+      .replace(
+        /(?:RUC|DNI|Fecha|Direcci[óo]n|Tipo\s+de\s+Moneda|Moneda|Forma\s+de\s+pago|Condici[óo]n\s+de\s+pago|Gu[íi]a\s+de\s+Remisi[óo]n).*$/i,
+        ''
+      )
       .trim();
   }
 
   // 6. Moneda y Forma de Pago
-  const moneda: 'PEN' | 'USD' = /D[ÓO]LARES|USD|\bUS\$/i.test(upper) ? 'USD' : 'PEN';
-  const formaPago: 'CONTADO' | 'CREDITO' = /FORMA\s+DE\s+PAGO\s*[:\-]?\s*CR[ÉE]DITO/i.test(upper)
+  const moneda: 'PEN' | 'USD' = /D[ÓO]LARES|(?:\bMONEDA\s*[:\-]?\s*USD\b)|\bUS\$/i.test(upper) ? 'USD' : 'PEN';
+  const formaPago: 'CONTADO' | 'CREDITO' = /(?:FORMA|CONDICI[ÓO]N)\s+DE\s+PAGO\s*[:\-]?\s*CR[ÉE]DITO/i.test(upper)
     ? 'CREDITO'
     : 'CONTADO';
 
   // Observación
   let observacion: string | undefined;
-  const obsMatch = normalized.match(/Observaci[óo]n\s*[:\-]\s*([^\n\r]{2,140})/i);
+  const obsMatch = normalized.match(/Observaci[óo]n(?:es)?\s*[:\-]\s*([^\n\r]{2,140})/i);
   if (obsMatch) {
-    const candidate = obsMatch[1].replace(/^(?:Cantidad|Unidad\s+Medida).*$/i, '').trim();
+    const candidate = obsMatch[1].replace(/^(?:Cantidad|Unidad\s+Medida|Forma\s+de\s+pago).*$/i, '').trim();
     if (candidate) observacion = candidate;
   }
 
-  // 7. Montos (Op. Gravada / Subtotal, Exonerada, Inafecta, Gratuita, Descuentos, ICBPER, Otros, IGV, Total)
-  const totalMatch = normalized.match(
-    /(?:Importe\s+Total|Total\s+Venta|Total\s+Comprobante)\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const igvMatch = normalized.match(
-    /\bI\.?G\.?V\.?(?:\s*\([\d.]+%?\))?\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const subMatch = normalized.match(
-    /(?:Sub\s*Total\s*Ventas|Op\.?\s*Gravada(?:s)?|Valor\s*Venta)\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const exoMatch = normalized.match(
-    /Op\.?\s*Exonerada(?:s)?\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const inaMatch = normalized.match(
-    /Op\.?\s*Inafecta(?:s)?\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const gratMatch = normalized.match(
-    /Operaciones\s+Gratuitas\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const descMatch = normalized.match(
-    /Descuentos\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const icbperMatch = normalized.match(
-    /ICBPER\s*[:\-]\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
-  const otrosMatch = normalized.match(
-    /Otros\s+Cargos\s*[:\-]?\s*(?:S\/\.?|US\$|\$)?\s*([\d,]+\.\d{2})/i
-  );
+  // 7. Montos (Total, IGV, Op. Gravada / Subtotal, Exonerada, Inafecta, Gratuita, Descuentos, ICBPER, Otros)
+  const total = !esRelacionMultipagina
+    ? matchLabeledAmount(
+        normalized,
+        'Importe\\s+Total|Total\\s+a\\s+Pagar|Total\\s+Venta|Total\\s+Comprobante|Total\\s+Documento|Precio\\s+Venta'
+      )
+    : undefined;
 
-  const total = parseLocalizedNumber(totalMatch?.[1]);
-  const igv = parseLocalizedNumber(igvMatch?.[1]);
+  const igv = !esRelacionMultipagina
+    ? matchLabeledAmount(normalized, '\\bI\\.?G\\.?V\\.?')
+    : undefined;
+
+  const subRaw = !esRelacionMultipagina
+    ? matchLabeledAmount(
+        normalized,
+        'Op\\.?\\s*Gravada(?:s)?|Operaciones\\s+Gravadas|Sub\\s*Total\\s*Ventas|Valor\\s*Venta(?!\\s+de\\s+Operaciones\\s+Gratuitas)'
+      )
+    : undefined;
+
+  const opExonerada = !esRelacionMultipagina
+    ? matchLabeledAmount(normalized, 'Op\\.?\\s*Exonerada(?:s)?|Operaciones\\s+Exoneradas')
+    : undefined;
+  const opInafecta = !esRelacionMultipagina
+    ? matchLabeledAmount(normalized, 'Op\\.?\\s*Inafecta(?:s)?|Operaciones\\s+Inafectas')
+    : undefined;
+  const opGratuita = !esRelacionMultipagina
+    ? matchLabeledAmount(normalized, 'Operaciones\\s+Gratuitas|Op\\.?\\s*Gratuita(?:s)?')
+    : undefined;
+  const descuentos = !esRelacionMultipagina
+    ? matchLabeledAmount(normalized, 'Descuentos(?:\\s+Totales)?')
+    : undefined;
+  const icbper = !esRelacionMultipagina ? matchLabeledAmount(normalized, 'ICBPER') : undefined;
+  const otrosCargos = !esRelacionMultipagina
+    ? matchLabeledAmount(normalized, 'Otros\\s+Cargos')
+    : undefined;
+
   const opGravada =
-    parseLocalizedNumber(subMatch?.[1]) ??
-    (total !== undefined && igv !== undefined && total >= igv ? roundSunat(total - igv, 2) : undefined);
-  const opExonerada = parseLocalizedNumber(exoMatch?.[1]);
-  const opInafecta = parseLocalizedNumber(inaMatch?.[1]);
-  const opGratuita = parseLocalizedNumber(gratMatch?.[1]);
-  const descuentos = parseLocalizedNumber(descMatch?.[1]);
-  const icbper = parseLocalizedNumber(icbperMatch?.[1]);
-  const otrosCargos = parseLocalizedNumber(otrosMatch?.[1]);
+    subRaw ??
+    (total !== undefined && igv !== undefined && total >= igv
+      ? roundSunat(total - igv - (opExonerada || 0) - (opInafecta || 0), 2)
+      : undefined);
 
   // 8. Tasa IGV real detectada del PDF
   let tasaIgvDetectada: number | undefined;
   if (opGravada && opGravada > 0 && igv !== undefined) {
     const rawPct = (igv / opGravada) * 100;
-    if (Math.abs(rawPct - 18) < 0.6) tasaIgvDetectada = 18;
-    else if (Math.abs(rawPct - 10.5) < 0.5) tasaIgvDetectada = 10.5;
+    if (Math.abs(rawPct - 18) < 0.65) tasaIgvDetectada = 18;
+    else if (Math.abs(rawPct - 10.5) < 0.55) tasaIgvDetectada = 10.5;
     else if (Math.abs(rawPct - 10) < 0.4) tasaIgvDetectada = 10;
     else if (Math.abs(rawPct - 15) < 0.5) tasaIgvDetectada = 15;
     else if (rawPct < 0.2) tasaIgvDetectada = 0;
@@ -450,37 +643,36 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
   } else if (total !== undefined && igv !== undefined && total > igv) {
     const baseEst = total - igv;
     const rawPct = baseEst > 0 ? (igv / baseEst) * 100 : 18;
-    if (Math.abs(rawPct - 18) < 0.6) tasaIgvDetectada = 18;
-    else if (Math.abs(rawPct - 10.5) < 0.5) tasaIgvDetectada = 10.5;
+    if (Math.abs(rawPct - 18) < 0.65) tasaIgvDetectada = 18;
+    else if (Math.abs(rawPct - 10.5) < 0.55) tasaIgvDetectada = 10.5;
     else tasaIgvDetectada = roundSunat(rawPct, 2);
   }
 
   const tasaDecimal = (tasaIgvDetectada ?? 18) / 100;
 
-  // 9. Extracción de ítems / líneas de detalle con cantidad y valor unitario
-  const items = extractSunatItems(rawLines, tasaDecimal);
+  // 9. Extracción de ítems / líneas de detalle con cantidad real y valor unitario
+  const items = !esRelacionMultipagina ? extractSunatItems(rawLines, tasaDecimal, total) : [];
 
-  // 10. Fecha de servicio real detectada (desde ítems u observación o cuerpo del PDF)
-  const fechaServicioDetectada =
-    items.find((it) => it.fechaServicioItem)?.fechaServicioItem ||
-    extractServiceDateFromText(observacion || '') ||
-    extractServiceDateFromText(normalized);
+  const cantidadItemsFacturados =
+    items.length > 0 ? roundSunat(items.reduce((acc, it) => acc + it.cantidad, 0), 4) : undefined;
+  const unidadesServicioDetectadas =
+    items.length > 0 ? roundSunat(items.reduce((acc, it) => acc + it.unidadesReales, 0), 4) : undefined;
 
-  // Evitar confundir una relación multipágina sin "Importe Total" ni estructura de comprobante
-  const esRelacionNoComprobante =
-    /DESCRIPCIONES\s+PARA\s+FACTURACI[ÓO]N|RELACI[ÓO]N\s+DETALLADA\s+DE\s+SERVICIOS/i.test(upper) &&
-    total === undefined;
+  // 10. Fecha de servicio real detectada
+  const fechaServicioDetectada = !esRelacionMultipagina
+    ? items.find((it) => it.fechaServicioItem)?.fechaServicioItem ||
+      extractServiceDateFromText(observacion || '') ||
+      extractServiceDateFromText(normalized)
+    : undefined;
 
   const esOficialSunat =
-    !esRelacionNoComprobante &&
-    (/SUNAT|FACTURA ELECTR[ÓO]NICA|BOLETA DE VENTA ELECTR[ÓO]NICA|NOTA DE CR[ÉE]DITO ELECTR[ÓO]NICA|REPRESENTACI[ÓO]N IMPRESA/i.test(
-      upper
-    ) ||
-      Boolean(serie && numero && total !== undefined));
+    !esRelacionMultipagina &&
+    Boolean(serie && numero && total !== undefined && Number.isFinite(total));
 
   return {
     fileName,
     relativePath,
+    numPages,
     tipoComprobante,
     serie,
     numero,
@@ -504,18 +696,22 @@ export function parseSunatText(rawText: string, fileName: string, relativePath?:
     igv,
     total,
     tasaIgvDetectada,
+    cantidadItemsFacturados,
+    unidadesServicioDetectadas,
     docModificado,
     motivoNota,
     observacion,
     items,
     esOficialSunat,
+    esRelacionMultipagina,
+    visualRows,
     rawTextPreview: normalized.slice(0, 600),
     fullText: normalized,
   };
 }
 
 /**
- * Lee un XML UBL 2.1 de SUNAT (Factura, Boleta, Nota de Crédito/Débito) si viene dentro de la carpeta.
+ * Lee un XML UBL 2.1 de SUNAT (Factura, Boleta, Nota de Crédito/Débito) con 100% de sus ítems y cantidades.
  */
 export function parseSunatXmlText(xmlText: string, fileName: string, relativePath?: string): ParsedSunatPdf {
   const tagVal = (tag: string, src = xmlText): string | undefined => {
@@ -533,16 +729,18 @@ export function parseSunatXmlText(xmlText: string, fileName: string, relativePat
     else if (typeCode === '01') tipoComprobante = '01';
   }
 
-  const rawId = tagVal('ID') || '';
-  const idMatch = rawId.match(/^([A-Z0-9]{4})-(\d{1,8})$/i);
+  // Tomar el ID de nivel raíz (antes de Signature / AccountingSupplierParty)
+  const headerSlice = xmlText.split(/<(?:[a-zA-Z0-9]+:)?AccountingSupplierParty/i)[0] || xmlText;
+  const rawId = tagVal('ID', headerSlice) || tagVal('ID') || '';
+  const idMatch = rawId.match(/^([A-Z0-9]{4})-0*(\d{1,8})$/i);
   const fromFile = extractSerieNumeroFromFileName(fileName);
   const serie = idMatch ? idMatch[1].toUpperCase() : fromFile?.serie;
   const numero = idMatch ? idMatch[2].replace(/^0+/, '') || '0' : fromFile?.numero;
   const numeroInt = numero && /^\d+$/.test(numero) ? parseInt(numero, 10) : undefined;
   const serieNumero = serie && numero ? `${serie}-${numero.padStart(6, '0')}` : undefined;
 
-  const fechaEmision = tagVal('IssueDate');
-  const monedaRaw = tagVal('DocumentCurrencyCode') || 'PEN';
+  const fechaEmision = tagVal('IssueDate', headerSlice) || tagVal('IssueDate');
+  const monedaRaw = tagVal('DocumentCurrencyCode', headerSlice) || 'PEN';
   const moneda: 'PEN' | 'USD' = monedaRaw.toUpperCase() === 'USD' ? 'USD' : 'PEN';
 
   const supplierBlock = tagVal('AccountingSupplierParty') || '';
@@ -553,16 +751,16 @@ export function parseSunatXmlText(xmlText: string, fileName: string, relativePat
   const razonSocialCliente = tagVal('RegistrationName', customerBlock);
 
   const legalMonetary = tagVal('LegalMonetaryTotal') || tagVal('RequestedMonetaryTotal') || '';
-  const total = parseLocalizedNumber(tagVal('PayableAmount', legalMonetary));
-  const opGravada = parseLocalizedNumber(tagVal('LineExtensionAmount', legalMonetary));
-  const igv = parseLocalizedNumber(tagVal('TaxAmount'));
+  const total = parseFlexibleNumber(tagVal('PayableAmount', legalMonetary));
+  const opGravada = parseFlexibleNumber(tagVal('LineExtensionAmount', legalMonetary));
+  const igv = parseFlexibleNumber(tagVal('TaxAmount'));
 
   let tasaIgvDetectada: number | undefined;
-  const pctXml = parseLocalizedNumber(tagVal('Percent'));
+  const pctXml = parseFlexibleNumber(tagVal('Percent'));
   if (pctXml !== undefined) tasaIgvDetectada = pctXml;
   else if (opGravada && opGravada > 0 && igv !== undefined) {
     const rawPct = (igv / opGravada) * 100;
-    tasaIgvDetectada = Math.abs(rawPct - 10.5) < 0.5 ? 10.5 : Math.abs(rawPct - 18) < 0.6 ? 18 : roundSunat(rawPct, 2);
+    tasaIgvDetectada = Math.abs(rawPct - 10.5) < 0.55 ? 10.5 : Math.abs(rawPct - 18) < 0.65 ? 18 : roundSunat(rawPct, 2);
   }
   const tasaDecimal = (tasaIgvDetectada ?? 18) / 100;
 
@@ -578,17 +776,22 @@ export function parseSunatXmlText(xmlText: string, fileName: string, relativePat
   const lineRegex = /<(?:[a-zA-Z0-9]+:)?(?:InvoiceLine|CreditNoteLine|DebitNoteLine)\b[\s\S]*?<\/(?:[a-zA-Z0-9]+:)?(?:InvoiceLine|CreditNoteLine|DebitNoteLine)>/gi;
   const lineBlocks = Array.from(xmlText.matchAll(lineRegex)).map((m) => m[0]);
   const items: ParsedSunatItem[] = lineBlocks.map((blk) => {
-    const cantidad = parseLocalizedNumber(tagVal('InvoicedQuantity', blk) || tagVal('CreditedQuantity', blk) || tagVal('DebitedQuantity', blk)) || 1;
+    const cantidad =
+      parseFlexibleNumber(
+        tagVal('InvoicedQuantity', blk) || tagVal('CreditedQuantity', blk) || tagVal('DebitedQuantity', blk)
+      ) || 1;
     const unitMatch = blk.match(/unitCode="([^"]+)"/i);
     const unidad = (unitMatch?.[1] || 'NIU').toUpperCase();
     const descripcion = tagVal('Description', tagVal('Item', blk) || blk) || 'SERVICIO';
-    const valorUnitario = parseLocalizedNumber(tagVal('PriceAmount', tagVal('Price', blk) || '')) || 0;
-    const precioRef = parseLocalizedNumber(tagVal('PriceAmount', tagVal('AlternativeConditionPrice', blk) || ''));
+    const valorUnitario = parseFlexibleNumber(tagVal('PriceAmount', tagVal('Price', blk) || '')) || 0;
+    const precioRef = parseFlexibleNumber(tagVal('PriceAmount', tagVal('AlternativeConditionPrice', blk) || ''));
     const precioUnitarioConIgv = precioRef ?? roundSunat(valorUnitario * (1 + tasaDecimal), 4);
-    const lineExt = parseLocalizedNumber(tagVal('LineExtensionAmount', blk)) ?? valorUnitario * cantidad;
+    const lineExt = parseFlexibleNumber(tagVal('LineExtensionAmount', blk)) ?? valorUnitario * cantidad;
     const totalLineaEstimado = roundSunat(lineExt * (1 + tasaDecimal), 2);
+    const unidadesReales = inferUnidadesRealesFromDescripcion(cantidad, descripcion);
     return {
       cantidad,
+      unidadesReales,
       unidad,
       descripcion,
       valorUnitario,
@@ -599,11 +802,16 @@ export function parseSunatXmlText(xmlText: string, fileName: string, relativePat
     };
   });
 
+  const cantidadItemsFacturados =
+    items.length > 0 ? roundSunat(items.reduce((acc, it) => acc + it.cantidad, 0), 4) : undefined;
+  const unidadesServicioDetectadas =
+    items.length > 0 ? roundSunat(items.reduce((acc, it) => acc + it.unidadesReales, 0), 4) : undefined;
   const fechaServicioDetectada = items.find((it) => it.fechaServicioItem)?.fechaServicioItem;
 
   return {
     fileName,
     relativePath,
+    numPages: 1,
     tipoComprobante,
     serie,
     numero,
@@ -621,6 +829,8 @@ export function parseSunatXmlText(xmlText: string, fileName: string, relativePat
     igv,
     total,
     tasaIgvDetectada,
+    cantidadItemsFacturados,
+    unidadesServicioDetectadas,
     docModificado,
     motivoNota,
     items,
@@ -638,21 +848,14 @@ interface PdfTextItemLike {
 }
 
 /**
- * Lee un archivo PDF real en el navegador con pdfjs-dist, reconstruyendo las filas visuales
- * mediante coordenadas (Y, X) y liberando memoria del worker tras cada documento (apto para 500-2000+ PDFs).
+ * Extrae el 100% de las páginas (1..numPages sin truncar jamás páginas intermedias) de un archivo PDF,
+ * reconstruyendo cada fila visual por coordenadas (Y, X) y liberando memoria tras cada página.
  */
-export async function parseSunatPdfFile(file: File, relativePath?: string): Promise<ParsedSunatPdf> {
-  const relPath = relativePath || (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-
-  if (file.name.toLowerCase().endsWith('.xml')) {
-    try {
-      const xmlText = await file.text();
-      return parseSunatXmlText(xmlText, file.name, relPath);
-    } catch {
-      return parseSunatText('', file.name, relPath);
-    }
-  }
-
+export async function extractAllPdfVisualRows(file: File): Promise<{
+  numPages: number;
+  visualRows: PdfVisualRow[];
+  fullText: string;
+}> {
   let loadingTask: { promise: Promise<unknown>; destroy: () => Promise<void> } | null = null;
   let pdfDoc: { numPages: number; getPage: (n: number) => Promise<unknown>; destroy: () => Promise<void> } | null = null;
 
@@ -674,16 +877,10 @@ export async function parseSunatPdfFile(file: File, relativePath?: string): Prom
       destroy: () => Promise<void>;
     };
 
-    // Leer hasta las primeras 6 páginas y SIEMPRE incluir la última página si tiene más de 6
-    // (para nunca perder el Importe Total que va al pie de la última página en facturas extensas)
-    const pageNumbers: number[] = [];
-    const limitFirst = Math.min(pdf.numPages, 6);
-    for (let p = 1; p <= limitFirst; p++) pageNumbers.push(p);
-    if (pdf.numPages > limitFirst) pageNumbers.push(pdf.numPages);
+    const visualRows: PdfVisualRow[] = [];
 
-    const allLines: string[] = [];
-
-    for (const pageNum of pageNumbers) {
+    // Leer ABSOLUTAMENTE TODAS LAS PÁGINAS del documento (1 a numPages)
+    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
       const page = await pdf.getPage(pageNum);
       const content = await page.getTextContent();
 
@@ -701,32 +898,39 @@ export async function parseSunatPdfFile(file: File, relativePath?: string): Prom
 
       // Agrupar tokens por fila visual (misma coordenada Y con tolerancia de ±3.5 pt)
       positioned.sort((a, b) => b.y - a.y || a.x - b.x);
-      const rows: Array<{ y: number; cells: Array<{ x: number; str: string }> }> = [];
+      const pageRows: Array<{ y: number; cells: PdfPositionedCell[] }> = [];
 
       for (const tok of positioned) {
-        const existingRow = rows.find((r) => Math.abs(r.y - tok.y) <= 3.5);
+        const existingRow = pageRows.find((r) => Math.abs(r.y - tok.y) <= 3.5);
         if (existingRow) {
           existingRow.cells.push({ x: tok.x, str: tok.str });
         } else {
-          rows.push({ y: tok.y, cells: [{ x: tok.x, str: tok.str }] });
+          pageRows.push({ y: tok.y, cells: [{ x: tok.x, str: tok.str }] });
         }
       }
 
-      for (const row of rows) {
+      for (const row of pageRows) {
         row.cells.sort((a, b) => a.x - b.x);
-        allLines.push(row.cells.map((c) => c.str).join(' '));
+        visualRows.push({
+          page: pageNum,
+          y: row.y,
+          cells: row.cells,
+          text: row.cells.map((c) => c.str).join(' '),
+        });
       }
 
       try {
         page.cleanup();
       } catch {
-        // Ignorar si no aplica
+        // ignore
       }
     }
 
-    return parseSunatText(allLines.join('\n'), file.name, relPath);
-  } catch {
-    return parseSunatText('', file.name, relPath);
+    return {
+      numPages: pdf.numPages,
+      visualRows,
+      fullText: visualRows.map((r) => r.text).join('\n'),
+    };
   } finally {
     try {
       if (pdfDoc) await pdfDoc.destroy();
@@ -738,5 +942,28 @@ export async function parseSunatPdfFile(file: File, relativePath?: string): Prom
     } catch {
       // ignore
     }
+  }
+}
+
+/**
+ * Lee un archivo PDF o XML real en el navegador leyendo el 100% de sus páginas, filas e ítems.
+ */
+export async function parseSunatPdfFile(file: File, relativePath?: string): Promise<ParsedSunatPdf> {
+  const relPath = relativePath || (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+
+  if (file.name.toLowerCase().endsWith('.xml')) {
+    try {
+      const xmlText = await file.text();
+      return parseSunatXmlText(xmlText, file.name, relPath);
+    } catch {
+      return parseSunatText('', file.name, relPath);
+    }
+  }
+
+  try {
+    const { numPages, visualRows, fullText } = await extractAllPdfVisualRows(file);
+    return parseSunatText(fullText, file.name, relPath, visualRows, numPages);
+  } catch {
+    return parseSunatText('', file.name, relPath);
   }
 }

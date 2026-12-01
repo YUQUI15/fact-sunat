@@ -51,22 +51,26 @@ export const DashboardResumen: React.FC<DashboardResumenProps> = ({
     let total = 0;
     let gravada = 0;
     let igv = 0;
+    let unidades = 0;
     let facturas = 0;
     let boletas = 0;
     let emitidos = 0;
     let archivados = 0;
 
     for (const r of activos) {
+      const sign = r.tipoComprobante === '07' ? -1 : 1;
       const c = calculateComprobante(r);
-      total = roundSunat(total + c.importeTotal, 2);
-      gravada = roundSunat(gravada + c.opGravada, 2);
-      igv = roundSunat(igv + c.igvTotal, 2);
+      const unid = r.items.reduce((u, it) => u + (it.cantidad || 1), 0);
+      total = roundSunat(total + sign * c.importeTotal, 2);
+      gravada = roundSunat(gravada + sign * c.opGravada, 2);
+      igv = roundSunat(igv + sign * c.igvTotal, 2);
+      unidades = roundSunat(unidades + sign * unid, 2);
       if (r.tipoComprobante === '01') facturas++;
       if (r.tipoComprobante === '03') boletas++;
       if (r.estado === 'EMITIDO' || r.estado === 'ARCHIVADO') emitidos++;
       if (r.pdfAdjunto?.esOficialSunat) archivados++;
     }
-    return { total, gravada, igv, facturas, boletas, emitidos, archivados, totalDocs: activos.length };
+    return { total, gravada, igv, unidades, facturas, boletas, emitidos, archivados, totalDocs: activos.length };
   }, [activos]);
 
   const auditoriaList = useMemo(() => {
@@ -91,6 +95,7 @@ export const DashboardResumen: React.FC<DashboardResumenProps> = ({
           r.numeroDocCliente && r.numeroDocCliente !== '-' ? ` (${r.numeroDocCliente})` : ''
         }`;
 
+      const sign = r.tipoComprobante === '07' ? -1 : 1;
       const calc = calculateComprobante(r);
       const curr = map.get(key) || {
         label: key,
@@ -104,9 +109,9 @@ export const DashboardResumen: React.FC<DashboardResumenProps> = ({
       curr.count++;
       if (r.tipoComprobante === '01') curr.facturas++;
       if (r.tipoComprobante === '03') curr.boletas++;
-      curr.gravada = roundSunat(curr.gravada + calc.opGravada, 2);
-      curr.igv = roundSunat(curr.igv + calc.igvTotal, 2);
-      curr.total = roundSunat(curr.total + calc.importeTotal, 2);
+      curr.gravada = roundSunat(curr.gravada + sign * calc.opGravada, 2);
+      curr.igv = roundSunat(curr.igv + sign * calc.igvTotal, 2);
+      curr.total = roundSunat(curr.total + sign * calc.importeTotal, 2);
       map.set(key, curr);
     }
     const arr = Array.from(map.values());

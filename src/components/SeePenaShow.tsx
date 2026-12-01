@@ -1,2442 +1,2431 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
   AlertTriangle,
-  CalendarClock,
+  Archive,
+  Check,
   CheckCircle2,
-  Code2,
-  CreditCard,
+  ClipboardPaste,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCheck2,
+  FileCode2,
   FileSpreadsheet,
-  Layers,
-  Music,
+  FileText,
+  FileWarning,
+  FolderUp,
+  KeyRound,
+  Lock,
+  Pause,
+  Play,
   Plus,
-  Printer,
-  Receipt,
-  Rocket,
+  RefreshCw,
   RotateCcw,
-  Search,
-  Settings2,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
-  Split,
   Trash2,
-  Users,
-  UtensilsCrossed,
-  Wallet,
-  Zap,
+  Unlock,
+  Upload,
+  Wand2,
 } from 'lucide-react';
-import { AutomatizadorMasivoPena } from './AutomatizadorMasivoPena';
-import type { ComprobanteRecord, EmpresaEmisoraConfig, TipoDocIdentidad } from '../types/sunat';
-import type {
-  AgenciaTuristica,
-  CategoriaCartaPena,
-  ConfigSeePena,
-  LineaComandaPena,
-  MedioPagoPena,
-  MesaSalonPena,
-  ProductoCartaPena,
-  ReservaShowPena,
-  TicketEmitidoPena,
-  ZonaSalon,
-} from '../types/penaShow';
+import type { ComprobanteRecord, EmpresaEmisoraConfig } from '../types/sunat';
 import {
-  buildComprobanteFromLineasPena,
-  buildFacturaConsolidadaAgencia,
-  calcularTotalesLineasPena,
-  createInitialMesas,
-  DEFAULT_CARTA_PENA,
-  exportCierreFuncionPenaExcel,
-  generateTicket80mmPdfBlob,
-  MEDIOS_PAGO_META,
-  penaStorage,
-  splitAmountExactCentavos,
-  ZONAS_SALON_META,
-} from '../lib/penaShowEngine';
-import { formatFixed, formatMoney, roundSunat } from '../lib/sunatMath';
-import { getHoyPeruISO, validarDniPeru, validarRucPeru } from '../lib/sunatValidators';
-import { generateUbl21Xml } from '../lib/sunatUblXml';
+  construirReporteAuditoriaLote,
+  convertirLoteCenasAComprobantes,
+  corregirAnioEnAlertasLote,
+  createSampleLoteQuenas,
+  DEFAULT_BATCH_CENAS_CONFIG,
+  descargarExcelPlantillaAdaptada,
+  descargarPdfRelacionCenas,
+  descargarPlantillaModeloVaciaExcel,
+  importarExcelRelacionCenas,
+  parsearTextoRelacionCenas,
+  parseFechaCenaRobusta,
+  recalcularFilaCena,
+  type BatchCenasConfig,
+  type EstrategiaEmisionLote,
+  type RegistroCenaLote,
+  type TipoComensalLote,
+} from '../lib/penaBatchAutomatizador';
+import { parseSunatPdfFile } from '../lib/sunatPdfParser';
+import { extractFilesFromDataTransfer } from '../lib/pdfLiquidacionEngine';
+import {
+  buildCanonicalUnsignedUbl21,
+  buildCanonicalVoidedDocumentsXml,
+  generateOfficialElectronicInvoicePdfBlob,
+  generateSelfSignedBetaCertificate,
+  parseSunatCdrZipBase64,
+  signUblXmlAndPackZip,
+  SUNAT_SOAP_ENDPOINTS,
+  unlockPkcs12Certificate,
+  validarVentanaFechaEmisionSunat,
+  type CertificateMetadata,
+  type SunatEnvironment,
+} from '../lib/sunatP12Signer';
+import { downloadSunatSolExtensionZip } from '../lib/sunatSolExtensionBuilder';
+import { calculateComprobante, formatFixed, roundSunat } from '../lib/sunatMath';
+import { getHoyPeruISO } from '../lib/sunatValidators';
 import { triggerDownload } from '../lib/exporters';
 
 interface SeePenaShowProps {
   emisorGeneral: EmpresaEmisoraConfig;
-  comprobantesGlobales: ComprobanteRecord[];
+  comprobantesGlobales?: ComprobanteRecord[];
   onRegisterComprobantes: (nuevos: ComprobanteRecord[]) => void;
-  onJumpToEmitSol: (comprobanteId: string) => void;
+  onJumpToEmitSol?: (comprobanteId: string) => void;
   onActiveTablesChange?: (count: number) => void;
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
-type PenaSubTab = 'AUTOMATIZADOR' | 'SALON' | 'RESERVAS' | 'CARTA' | 'TICKETS' | 'CIERRE';
+type SeeTab = 'PLANTILLA_ADAPTADOR' | 'MOTOR_SENDBILL' | 'ANULACION_BAJA';
 
-const CATEGORIAS_META: Record<CategoriaCartaPena, string> = {
-  PAQUETES_SHOW: 'Paquetes Cena + Show',
-  ENTRADAS_COVER: 'Entradas / Cover',
-  PLATOS_CRIOLLOS: 'Platos Criollos',
-  PIQUEOS: 'Piqueos & Rondas',
-  BAR_COCTELERIA: 'Bar & Coctelería',
-  EVENTOS_OTROS: 'Eventos / Otros',
-};
+export interface EmisionDirectaItemResult {
+  comprobanteId: string;
+  docId: string; // ej. F001-00000001
+  notaRef: string;
+  environment: SunatEnvironment;
+  status: 'ACEPTADA' | 'RECHAZADA' | 'ERROR';
+  responseCode: string;
+  description: string;
+  notes: string[];
+  digestValue: string;
+  qrText: string;
+  signedXml: string;
+  xmlFileName: string;
+  cdrZipBase64?: string;
+  importeTotal: number;
+  igvTotal: number;
+  fechaEmision: string;
+  rucCliente: string;
+  razonSocialCliente: string;
+  recordSnapshot: ComprobanteRecord;
+  timestamp: string;
+}
+
+interface BajaTicketRecord {
+  id: string;
+  docId: string; // RA-YYYYMMDD-1
+  environment: SunatEnvironment;
+  ticket: string;
+  comprobantesAfectados: string[];
+  estado: 'TICKET_RECIBIDO' | 'ACEPTADA_CDR' | 'RECHAZADA';
+  mensaje: string;
+  signedXml: string;
+  cdrZipBase64?: string;
+  creadoEn: string;
+}
+
+const STORAGE_KEY_CFG = 'factsunat_see_direct_cfg_v2';
+const STORAGE_KEY_ROWS = 'factsunat_see_direct_rows_v2';
+const STORAGE_KEY_HISTORY = 'factsunat_see_direct_hist_v2';
+const STORAGE_KEY_BAJAS = 'factsunat_see_direct_bajas_v2';
 
 export const SeePenaShow: React.FC<SeePenaShowProps> = ({
   emisorGeneral,
-  comprobantesGlobales,
   onRegisterComprobantes,
-  onJumpToEmitSol,
-  onActiveTablesChange,
   onNotify,
 }) => {
-  const [subTab, setSubTab] = useState<PenaSubTab>('AUTOMATIZADOR');
-  const [penaCfg, setPenaCfg] = useState<ConfigSeePena>(() => penaStorage.loadConfig());
-  const [carta, setCarta] = useState<ProductoCartaPena[]>(() => penaStorage.loadCarta());
-  const [mesas, setMesas] = useState<MesaSalonPena[]>(() => penaStorage.loadMesas());
-  const [agencias, setAgencias] = useState<AgenciaTuristica[]>(() => penaStorage.loadAgencias());
-  const [reservas, setReservas] = useState<ReservaShowPena[]>(() => penaStorage.loadReservas());
-  const [tickets, setTickets] = useState<TicketEmitidoPena[]>(() => penaStorage.loadTickets());
+  const [activeTab, setActiveTab] = useState<SeeTab>('PLANTILLA_ADAPTADOR');
+  const hoyPeru = useMemo(() => getHoyPeruISO(), []);
 
-  // Salón & POS state
-  const [zonaFiltro, setZonaFiltro] = useState<ZonaSalon | 'TODAS'>('TODAS');
-  const [selectedMesaId, setSelectedMesaId] = useState<string>(() => mesas[0]?.id || 'mesa-1');
-  const [catActiva, setCatActiva] = useState<CategoriaCartaPena>('PAQUETES_SHOW');
-  const [busquedaCarta, setBusquedaCarta] = useState<string>('');
-  const [showCheckoutModal, setShowCheckoutModal] = useState<boolean>(false);
-  const [showConfigModal, setShowConfigModal] = useState<boolean>(false);
-
-  // Modal Checkout / Emisión SEE state
-  const [modoLiquidacion, setModoLiquidacion] = useState<'UNICA' | 'PARTES_IGUALES' | 'AGENCIA_Y_EXTRAS'>('UNICA');
-  const [partesSplit, setPartesSplit] = useState<number>(2);
-  const [tipoComp, setTipoComp] = useState<'01' | '03'>('03');
-  const [tipoDoc, setTipoDoc] = useState<TipoDocIdentidad>('0');
-  const [numDoc, setNumDoc] = useState<string>('-');
-  const [nombreCli, setNombreCli] = useState<string>('CLIENTES VARIOS');
-  const [dirCli, setDirCli] = useState<string>('');
-  const [medioPago, setMedioPago] = useState<MedioPagoPena>('TARJETA_POS');
-  const [refPago, setRefPago] = useState<string>('');
-  const [modoGlosa, setModoGlosa] = useState<'DETALLADO' | 'POR_CONSUMO'>('DETALLADO');
-  const [lookupLoading, setLookupLoading] = useState<boolean>(false);
-
-  // Reservas & Agencias form state
-  const hoy = useMemo(() => getHoyPeruISO(), []);
-  const [resFecha, setResFecha] = useState<string>(hoy);
-  const [resHora, setResHora] = useState<string>('20:00');
-  const [resFile, setResFile] = useState<string>('');
-  const [resGrupo, setResGrupo] = useState<string>('');
-  const [resAgenciaId, setResAgenciaId] = useState<string>('');
-  const [resPax, setResPax] = useState<number>(6);
-  const [resTc, setResTc] = useState<number>(1);
-  const [resTarifa, setResTarifa] = useState<number>(90);
-  const [resMesaId, setResMesaId] = useState<string>('');
-  const [selectedVoucherIds, setSelectedVoucherIds] = useState<string[]>([]);
-
-  // Nueva Agencia form
-  const [agRuc, setAgRuc] = useState('');
-  const [agRazon, setAgRazon] = useState('');
-  const [agComercial, setAgComercial] = useState('');
-  const [agTarifa, setAgTarifa] = useState('90');
-  const [agCondicion, setAgCondicion] = useState<'CONTADO' | 'CREDITO'>('CREDITO');
-
-  // Nuevo Producto Carta form
-  const [pCodigo, setPCodigo] = useState('');
-  const [pNombre, setPNombre] = useState('');
-  const [pCat, setPCat] = useState<CategoriaCartaPena>('PLATOS_CRIOLLOS');
-  const [pPub, setPPub] = useState('');
-  const [pAg, setPAg] = useState('');
-
-  // Persistencia automática
-  useEffect(() => penaStorage.saveConfig(penaCfg), [penaCfg]);
-  useEffect(() => penaStorage.saveCarta(carta), [carta]);
-  useEffect(() => {
-    penaStorage.saveMesas(mesas);
-    const activas = mesas.filter((m) => m.estado === 'OCUPADA' || m.estado === 'PRECUENTA').length;
-    onActiveTablesChange?.(activas);
-  }, [mesas, onActiveTablesChange]);
-  useEffect(() => penaStorage.saveAgencias(agencias), [agencias]);
-  useEffect(() => penaStorage.saveReservas(reservas), [reservas]);
-  useEffect(() => penaStorage.saveTickets(tickets), [tickets]);
-
-  const mesaActiva = useMemo(
-    () => mesas.find((m) => m.id === selectedMesaId) || mesas[0],
-    [mesas, selectedMesaId]
-  );
-
-  const mesasFiltradas = useMemo(
-    () => (zonaFiltro === 'TODAS' ? mesas : mesas.filter((m) => m.zona === zonaFiltro)),
-    [mesas, zonaFiltro]
-  );
-
-  const calculoMesa = useMemo(() => {
-    if (!mesaActiva) return null;
-    return calcularTotalesLineasPena(
-      mesaActiva.lineas,
-      penaCfg.tasaIgvPena,
-      penaCfg.recargoConsumoPct,
-      mesaActiva.descuentoMonto
-    );
-  }, [mesaActiva, penaCfg.tasaIgvPena, penaCfg.recargoConsumoPct]);
-
-  const productosFiltrados = useMemo(() => {
-    const q = busquedaCarta.trim().toLowerCase();
-    return carta.filter((p) => {
-      if (!p.activo) return false;
-      if (q) {
-        return p.nombre.toLowerCase().includes(q) || p.codigo.toLowerCase().includes(q);
-      }
-      return p.categoria === catActiva;
-    });
-  }, [carta, catActiva, busquedaCarta]);
-
-  const statsSalon = useMemo(() => {
-    const ocupadas = mesas.filter((m) => m.estado === 'OCUPADA' || m.estado === 'PRECUENTA');
-    const paxEnSalon = ocupadas.reduce((acc, m) => acc + (m.paxAdultos || 0), 0);
-    const consumoEnCurso = ocupadas.reduce((acc, m) => {
-      const c = calcularTotalesLineasPena(
-        m.lineas,
-        penaCfg.tasaIgvPena,
-        penaCfg.recargoConsumoPct,
-        m.descuentoMonto
-      );
-      return roundSunat(acc + c.importeTotal, 2);
-    }, 0);
-    return { ocupadas: ocupadas.length, libres: mesas.length - ocupadas.length, paxEnSalon, consumoEnCurso };
-  }, [mesas, penaCfg.tasaIgvPena, penaCfg.recargoConsumoPct]);
-
-  const updateMesa = (id: string, updater: (m: MesaSalonPena) => MesaSalonPena) => {
-    setMesas((prev) => prev.map((m) => (m.id === id ? updater(m) : m)));
-  };
-
-  const handleAgregarProductoAMesa = (prod: ProductoCartaPena) => {
-    if (!mesaActiva) return;
-    const precioElegido = mesaActiva.usarTarifaAgencia ? prod.precioAgencia : prod.precioPublico;
-    const pagadorDefecto: 'AGENCIA' | 'DIRECTO' =
-      mesaActiva.agenciaId &&
-      (prod.categoria === 'PAQUETES_SHOW' || prod.categoria === 'ENTRADAS_COVER')
-        ? 'AGENCIA'
-        : 'DIRECTO';
-
-    updateMesa(mesaActiva.id, (m) => {
-      const existing = m.lineas.find(
-        (l) => l.productoId === prod.id && l.precioUnitario === precioElegido && l.pagador === pagadorDefecto
-      );
-      const nuevasLineas: LineaComandaPena[] = existing
-        ? m.lineas.map((l) => (l.id === existing.id ? { ...l, cantidad: l.cantidad + 1 } : l))
-        : [
-            ...m.lineas,
-            {
-              id: crypto.randomUUID(),
-              productoId: prod.id,
-              codigo: prod.codigo,
-              nombre: prod.nombre,
-              unidad: prod.unidad,
-              cantidad: 1,
-              precioUnitario: precioElegido,
-              afectacion: prod.afectacion,
-              pagador: pagadorDefecto,
-            },
-          ];
-
-      return {
-        ...m,
-        estado: m.estado === 'LIBRE' || m.estado === 'RESERVADA' ? 'OCUPADA' : m.estado,
-        paxAdultos: m.paxAdultos > 0 ? m.paxAdultos : 2,
-        abiertaEn: m.abiertaEn || new Date().toISOString(),
-        lineas: nuevasLineas,
-      };
-    });
-  };
-
-  const handleAbrirModalCobro = () => {
-    if (!mesaActiva || !mesaActiva.lineas.length) {
-      onNotify('Agrega al menos un consumo a la mesa antes de emitir comprobante.', 'error');
-      return;
-    }
-    const tieneLineasAgencia = mesaActiva.lineas.some((l) => l.pagador === 'AGENCIA');
-    const tieneLineasDirecto = mesaActiva.lineas.some((l) => l.pagador === 'DIRECTO');
-
-    if (mesaActiva.agenciaId && tieneLineasAgencia && tieneLineasDirecto) {
-      setModoLiquidacion('AGENCIA_Y_EXTRAS');
-    } else {
-      setModoLiquidacion('UNICA');
-    }
-
-    if (mesaActiva.agenciaId && !tieneLineasDirecto) {
-      const ag = agencias.find((a) => a.id === mesaActiva.agenciaId);
-      if (ag) {
-        setTipoComp('01');
-        setTipoDoc('6');
-        setNumDoc(ag.ruc);
-        setNombreCli(ag.razonSocial);
-        setDirCli(ag.direccion);
-        setMedioPago(ag.condicionPago === 'CREDITO' ? 'VOUCHER_AGENCIA' : 'TRANSFERENCIA');
-      }
-    } else {
-      setTipoComp('03');
-      setTipoDoc('0');
-      setNumDoc('-');
-      setNombreCli('CLIENTES VARIOS');
-      setDirCli('');
-      setMedioPago('TARJETA_POS');
-    }
-    setRefPago('');
-    setShowCheckoutModal(true);
-  };
-
-  const handleConsultarDocCheckout = async () => {
-    const clean = numDoc.replace(/\D/g, '');
-    if (tipoDoc === '6') {
-      const v = validarRucPeru(clean);
-      if (!v.valido) {
-        onNotify(v.motivo || 'RUC inválido', 'error');
-        return;
-      }
-    } else if (tipoDoc === '1') {
-      const v = validarDniPeru(clean);
-      if (!v.valido) {
-        onNotify(v.motivo || 'DNI inválido', 'error');
-        return;
-      }
-    } else {
-      return;
-    }
-
-    const agMatch = agencias.find((a) => a.ruc === clean);
-    if (agMatch) {
-      setNombreCli(agMatch.razonSocial);
-      setDirCli(agMatch.direccion);
-      onNotify(`Agencia encontrada: ${agMatch.razonSocial}`, 'success');
-      return;
-    }
-
-    setLookupLoading(true);
+  // 1. Configuración de Plantilla, Emisor, Cliente y Tarifas (Pasajero vs Guía G/C)
+  const [cfg, setCfg] = useState<BatchCenasConfig>(() => {
     try {
-      const tipoParam = tipoDoc === '6' ? 'ruc' : 'dni';
-      const resp = await fetch(`/api/consulta-doc?tipo=${tipoParam}&numero=${clean}`);
-      const data = await resp.json();
-      if (data.ok && data.razonSocial) {
-        setNombreCli(data.razonSocial);
-        if (data.direccion) setDirCli(data.direccion);
-        onNotify(`Encontrado: ${data.razonSocial}`, 'success');
-      } else {
-        onNotify('Ingresa la razón social o nombre manualmente.', 'info');
+      const saved = localStorage.getItem(STORAGE_KEY_CFG);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<BatchCenasConfig>;
+        return { ...DEFAULT_BATCH_CENAS_CONFIG, ...parsed };
       }
     } catch {
-      onNotify('Documento validado localmente; ingresa el nombre manualmente.', 'info');
-    } finally {
-      setLookupLoading(false);
+      // ignore
+    }
+    // Si hoy es 1, 2 o 3 del mes, sugerir automáticamente cierre fin de mes anterior (ej. 30/11/2026)
+    const vCheck = validarVentanaFechaEmisionSunat(hoyPeru, hoyPeru);
+    return {
+      ...DEFAULT_BATCH_CENAS_CONFIG,
+      fechaEmisionLegalSunat: vCheck.fechaSugeridaCierre || hoyPeru,
+    };
+  });
+
+  const [registros, setRegistros] = useState<RegistroCenaLote[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_ROWS);
+      return saved ? (JSON.parse(saved) as RegistroCenaLote[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [archivosLeidos, setArchivosLeidos] = useState<string[]>([]);
+  const [estrategia, setEstrategia] = useState<EstrategiaEmisionLote>('UNA_POR_RECIBO');
+  const [filterTipo, setFilterTipo] = useState<'TODOS' | 'PASAJERO' | 'GUIA' | 'ALERTAS'>('TODOS');
+  const [searchRow, setSearchRow] = useState('');
+  const [rowPage, setRowPage] = useState(0);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [anioCorreccionAlertas, setAnioCorreccionAlertas] = useState<number>(() =>
+    parseInt(hoyPeru.slice(0, 4), 10) || 2026
+  );
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // 2. Estado del Certificado Digital .p12 y Credenciales SUNAT (BETA por defecto estricto!)
+  const [environment, setEnvironment] = useState<SunatEnvironment>('BETA');
+  const [prodUnlockedConfirm, setProdUnlockedConfirm] = useState(false);
+  const [p12FileName, setP12FileName] = useState<string>('');
+  const [p12RawBytes, setP12RawBytes] = useState<Uint8Array | null>(null);
+  const [p12Password, setP12Password] = useState<string>('');
+  const [certMeta, setCertMeta] = useState<CertificateMetadata | null>(null);
+  const [certError, setCertError] = useState<string>('');
+
+  const [usuarioSolSecundario, setUsuarioSolSecundario] = useState<string>('APISUNAT');
+  const [claveSolSecundaria, setClaveSolSecundaria] = useState<string>('');
+  const [pausaMsCola, setPausaMsCola] = useState<number>(450);
+
+  // 3. Cola Secuencial y Resultados CDR / XML / PDF
+  const [emisionResults, setEmisionResults] = useState<EmisionDirectaItemResult[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_HISTORY);
+      return raw ? (JSON.parse(raw) as EmisionDirectaItemResult[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [canaryVerifiedProd, setCanaryVerifiedProd] = useState<boolean>(false);
+  const [queueRunning, setQueueRunning] = useState<boolean>(false);
+  const [queueProgress, setQueueProgress] = useState<{ done: number; total: number; currentDoc: string }>({
+    done: 0,
+    total: 0,
+    currentDoc: '',
+  });
+  const stopQueueRef = useRef<boolean>(false);
+
+  // 4. Anulación (Nota de Crédito 07 y Comunicación de Baja RA)
+  const [ncSerie, setNcSerie] = useState<string>('FC01');
+  const [ncCorrelativo, setNcCorrelativo] = useState<number>(1);
+  const [ncTargetDocId, setNcTargetDocId] = useState<string>('');
+  const [ncMotivoCod, setNcMotivoCod] = useState<'01' | '02' | '03' | '06' | '07'>('01');
+  const [ncSustento, setNcSustento] = useState<string>('Anulacion de la operacion por error en datos');
+  const [bajaCorrelativo, setBajaCorrelativo] = useState<number>(1);
+  const [bajaMotivo, setBajaMotivo] = useState<string>('Error en emision de comprobante');
+  const [bajasList, setBajasList] = useState<BajaTicketRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_BAJAS);
+      return raw ? (JSON.parse(raw) as BajaTicketRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [processingAnulacion, setProcessingAnulacion] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const p12InputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_CFG, JSON.stringify(cfg));
+    } catch {
+      // ignore
+    }
+  }, [cfg]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_ROWS, JSON.stringify(registros));
+    } catch {
+      // ignore
+    }
+  }, [registros]);
+
+  useEffect(() => {
+    try {
+      // Guardar últimos 300 resultados livianos
+      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(emisionResults.slice(0, 300)));
+    } catch {
+      // ignore
+    }
+  }, [emisionResults]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_BAJAS, JSON.stringify(bajasList.slice(0, 100)));
+    } catch {
+      // ignore
+    }
+  }, [bajasList]);
+
+  const emisorEfectivo: EmpresaEmisoraConfig = useMemo(
+    () => ({
+      ...emisorGeneral,
+      ruc: cfg.rucEmisor || emisorGeneral.ruc,
+      razonSocial: cfg.razonSocialEmisor || emisorGeneral.razonSocial,
+      nombreComercial: cfg.nombreComercialEmisor || emisorGeneral.nombreComercial,
+      direccion: cfg.direccionEmisor || emisorGeneral.direccion,
+      serieFacturaSol: cfg.serieFactura || 'F001',
+      tasaIgvDefecto: cfg.tasaIgv,
+    }),
+    [emisorGeneral, cfg]
+  );
+
+  const updateCfgAndRecalc = (patch: Partial<BatchCenasConfig>) => {
+    const next = { ...cfg, ...patch };
+    setCfg(next);
+    if (registros.length > 0) {
+      setRegistros((prev) => prev.map((r) => recalcularFilaCena(r, next)));
     }
   };
 
-  const handleConfirmarEmisionSee = (autoImprimir80mm: boolean) => {
-    if (!mesaActiva || !calculoMesa) return;
+  // Auditoría en vivo y totales exactos
+  const auditoria = useMemo(
+    () => construirReporteAuditoriaLote(registros, cfg, archivosLeidos),
+    [registros, cfg, archivosLeidos]
+  );
 
-    const nuevosComprobantes: ComprobanteRecord[] = [];
-    const nuevosTickets: TicketEmitidoPena[] = [];
-    let nextF = penaCfg.correlativoFacturaSee;
-    let nextB = penaCfg.correlativoBoletaSee;
+  const validacionFechaLegal = useMemo(
+    () => validarVentanaFechaEmisionSunat(cfg.fechaEmisionLegalSunat || hoyPeru, hoyPeru),
+    [cfg.fechaEmisionLegalSunat, hoyPeru]
+  );
 
-    if (modoLiquidacion === 'UNICA') {
-      // Validaciones SUNAT estrictas antes de emitir
-      if (tipoComp === '01') {
-        const vr = validarRucPeru(numDoc);
-        if (!vr.valido) {
-          onNotify(`RUC inválido para Factura: ${vr.motivo}`, 'error');
-          return;
+  const comprobantesCola = useMemo(
+    () => convertirLoteCenasAComprobantes(registros, cfg, estrategia),
+    [registros, cfg, estrategia]
+  );
+
+  // Serie válida para Web Service sendBill (SUNAT exige que Factura empiece con F, ej. F001)
+  const serieValidaSendBill = /^F[A-Z0-9]{3}$/i.test(cfg.serieFactura.trim());
+
+  // =========================================================================
+  // CARGA, AUDITORÍA Y ADAPTACIÓN DE CUALQUIER EXCEL O PDF DESORDENADO
+  // =========================================================================
+
+  const processUploadedSourceFiles = async (files: File[]) => {
+    if (!files.length) return;
+    try {
+      const accumulated: RegistroCenaLote[] = [];
+      const namesRead: string[] = [];
+
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.p12') || lower.endsWith('.pfx')) {
+          // Si subieron su certificado .p12 aquí por comodidad, cargarlo directo al módulo de firma!
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          setP12RawBytes(bytes);
+          setP12FileName(file.name);
+          setActiveTab('MOTOR_SENDBILL');
+          onNotify(`Certificado "${file.name}" cargado. Ingresa su contraseña para desbloquear la firma digital.`, 'info');
+          continue;
         }
-        if (!nombreCli.trim() || nombreCli.trim().toUpperCase() === 'CLIENTES VARIOS') {
-          onNotify('Ingresa la Razón Social de la empresa para emitir Factura.', 'error');
-          return;
+
+        if (lower.endsWith('.pdf') || lower.endsWith('.xml')) {
+          const parsedPdf = await parseSunatPdfFile(file);
+          const relRows = parsearTextoRelacionCenas(parsedPdf.fullText, cfg);
+          if (relRows.length > 0) {
+            accumulated.push(...relRows);
+            namesRead.push(file.name);
+          } else if (parsedPdf.esOficialSunat && parsedPdf.total !== undefined) {
+            const f = parseFechaCenaRobusta(parsedPdf.fechaServicioDetectada || parsedPdf.fechaEmision || '');
+            const desc =
+              parsedPdf.items.map((i) => i.descripcion).join(', ') ||
+              `SERVICIO ${parsedPdf.serieNumero || file.name}`;
+            const esGuia = /\b(?:G\/C|CONDUCTOR|GU[IÍ]A)\b/i.test(desc);
+            const cant =
+              parsedPdf.unidadesServicioDetectadas ??
+              parsedPdf.cantidadItemsFacturados ??
+              1;
+            accumulated.push(
+              recalcularFilaCena(
+                {
+                  id: crypto.randomUUID(),
+                  indice: accumulated.length + 1,
+                  recibo: parsedPdf.numero?.padStart(6, '0') || '000001',
+                  fechaRaw: f.fechaDisplay,
+                  fechaISO: f.fechaISO,
+                  fechaDisplay: f.fechaDisplay,
+                  alertaFecha: f.alertaFecha,
+                  tipo: esGuia ? 'GUIA' : 'PASAJERO',
+                  prefijoGuia: /\bCONDUCTOR\b/i.test(desc) ? 'CONDUCTOR' : 'G/C',
+                  cantidad: cant,
+                  nombresPasajeros: desc
+                    .replace(/\(\s*SERVICIO[\s\S]*$/i, '')
+                    .replace(/^\d+\s+CENAS?\s+(?:G\/C\s+|CONDUCTOR\s+)?/i, '')
+                    .trim(),
+                  descripcionSunat: desc,
+                  emitido: false,
+                },
+                cfg
+              )
+            );
+            namesRead.push(file.name);
+          }
+        } else if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
+          const xlsRows = await importarExcelRelacionCenas(file, cfg);
+          if (xlsRows.length > 0) {
+            accumulated.push(...xlsRows);
+            namesRead.push(file.name);
+          }
+        } else if (lower.endsWith('.txt')) {
+          const txt = await file.text();
+          const txtRows = parsearTextoRelacionCenas(txt, cfg);
+          if (txtRows.length > 0) {
+            accumulated.push(...txtRows);
+            namesRead.push(file.name);
+          }
         }
-      } else if (calculoMesa.importeTotal >= 700 && (tipoDoc === '0' || !numDoc.trim() || numDoc === '-')) {
-        onNotify(
-          'Norma SUNAT: Boleta igual o mayor a S/ 700.00 exige DNI, Pasaporte o Carnet de Extranjería del cliente.',
-          'error'
-        );
+      }
+
+      if (!accumulated.length) {
+        if (!files.some((f) => /\.(p12|pfx)$/i.test(f.name))) {
+          onNotify('No se encontraron filas de facturación reconocibles en el archivo subido.', 'error');
+        }
         return;
       }
 
-      const corr = tipoComp === '01' ? nextF++ : nextB++;
-      const built = buildComprobanteFromLineasPena({
-        mesa: mesaActiva,
-        lineas: mesaActiva.lineas,
-        emision: {
-          tipoComprobante: tipoComp,
-          tipoDocCliente: tipoComp === '01' ? '6' : tipoDoc,
-          numeroDocCliente: numDoc,
-          razonSocialCliente: nombreCli,
-          direccionCliente: dirCli,
-          medioPago,
-          formaPago: medioPago === 'VOUCHER_AGENCIA' ? 'CREDITO' : 'CONTADO',
-          referenciaPago: refPago,
-          modoDescripcion: modoGlosa,
-        },
-        penaConfig: penaCfg,
-        emisorGeneral,
-        correlativoAsignado: corr,
-        descuentoMonto: mesaActiva.descuentoMonto,
-      });
-      nuevosComprobantes.push(built.comprobante);
-      nuevosTickets.push(built.ticket);
-    } else if (modoLiquidacion === 'PARTES_IGUALES') {
-      const cuotas = splitAmountExactCentavos(calculoMesa.importeTotal, partesSplit);
-      const anyOver700 = cuotas.some((c) => c >= 700);
-      if (anyOver700 && (tipoDoc === '0' || numDoc === '-')) {
-        onNotify('Cada sub-cuenta sigue siendo ≥ S/ 700. Aumenta el número de partes o identifica al cliente.', 'error');
-        return;
-      }
-      cuotas.forEach((montoCuota, idx) => {
-        const corr = nextB++;
-        const built = buildComprobanteFromLineasPena({
-          mesa: { ...mesaActiva, paxAdultos: idx === 0 ? mesaActiva.paxAdultos : 0 },
-          lineas: mesaActiva.lineas,
-          emision: {
-            tipoComprobante: '03',
-            tipoDocCliente: tipoDoc,
-            numeroDocCliente: numDoc,
-            razonSocialCliente: nombreCli,
-            medioPago,
-            formaPago: 'CONTADO',
-            referenciaPago: refPago,
-            modoDescripcion: 'POR_CONSUMO',
-          },
-          penaConfig: penaCfg,
-          emisorGeneral,
-          correlativoAsignado: corr,
-          montoFijoSplit: montoCuota,
-          etiquetaSplit: `Cuenta dividida ${idx + 1}/${cuotas.length}`,
-        });
-        nuevosComprobantes.push(built.comprobante);
-        nuevosTickets.push(built.ticket);
-      });
-    } else if (modoLiquidacion === 'AGENCIA_Y_EXTRAS') {
-      const ag = agencias.find((a) => a.id === mesaActiva.agenciaId);
-      if (!ag) {
-        onNotify('Asigna una Agencia Turística a la mesa para separar Voucher Agencia vs Extras.', 'error');
-        return;
-      }
-      const lineasAg = mesaActiva.lineas.filter((l) => l.pagador === 'AGENCIA');
-      const lineasEx = mesaActiva.lineas.filter((l) => l.pagador === 'DIRECTO');
+      const reindexed = accumulated.map((r, idx) => ({ ...r, indice: idx + 1 }));
+      setRegistros(reindexed);
+      setArchivosLeidos(namesRead);
+      setRowPage(0);
 
-      if (lineasAg.length > 0) {
-        const builtAg = buildComprobanteFromLineasPena({
-          mesa: mesaActiva,
-          lineas: lineasAg,
-          emision: {
-            tipoComprobante: '01',
-            tipoDocCliente: '6',
-            numeroDocCliente: ag.ruc,
-            razonSocialCliente: ag.razonSocial,
-            direccionCliente: ag.direccion,
-            medioPago: ag.condicionPago === 'CREDITO' ? 'VOUCHER_AGENCIA' : 'TRANSFERENCIA',
-            formaPago: ag.condicionPago,
-            referenciaPago: 'Voucher Agencia',
-            modoDescripcion: 'DETALLADO',
-          },
-          penaConfig: penaCfg,
-          emisorGeneral,
-          correlativoAsignado: nextF++,
-        });
-        nuevosComprobantes.push(builtAg.comprobante);
-        nuevosTickets.push(builtAg.ticket);
-      }
-
-      if (lineasEx.length > 0) {
-        const calcEx = calcularTotalesLineasPena(lineasEx, penaCfg.tasaIgvPena, penaCfg.recargoConsumoPct, 0);
-        if (calcEx.importeTotal >= 700 && (tipoDoc === '0' || numDoc === '-')) {
-          onNotify('Los consumos extras superan S/ 700.00; ingresa DNI o Pasaporte del cliente.', 'error');
-          return;
-        }
-        const builtEx = buildComprobanteFromLineasPena({
-          mesa: { ...mesaActiva, paxAdultos: lineasAg.length > 0 ? 0 : mesaActiva.paxAdultos },
-          lineas: lineasEx,
-          emision: {
-            tipoComprobante: '03',
-            tipoDocCliente: tipoDoc,
-            numeroDocCliente: numDoc,
-            razonSocialCliente: nombreCli,
-            medioPago,
-            formaPago: 'CONTADO',
-            referenciaPago: refPago || 'Extras Mesa',
-            modoDescripcion: modoGlosa,
-          },
-          penaConfig: penaCfg,
-          emisorGeneral,
-          correlativoAsignado: nextB++,
-        });
-        nuevosComprobantes.push(builtEx.comprobante);
-        nuevosTickets.push(builtEx.ticket);
-      }
-    }
-
-    if (!nuevosComprobantes.length) return;
-
-    // Actualizar correlativos, guardar tickets, sincronizar con Bandeja Global y liberar mesa
-    setPenaCfg((prev) => ({
-      ...prev,
-      correlativoFacturaSee: nextF,
-      correlativoBoletaSee: nextB,
-    }));
-    setTickets((prev) => [...nuevosTickets, ...prev]);
-    onRegisterComprobantes(nuevosComprobantes);
-
-    if (mesaActiva.reservaId) {
-      setReservas((prev) =>
-        prev.map((r) =>
-          r.id === mesaActiva.reservaId
-            ? { ...r, estado: 'LIQUIDADA', comprobanteId: nuevosComprobantes[0].id }
-            : r
-        )
+      const totalUnid = reindexed.reduce((a, b) => a + b.cantidad, 0);
+      const totalSol = roundSunat(reindexed.reduce((a, b) => a + b.total, 0), 2);
+      onNotify(
+        `Archivo auditado y adaptado al 100%: ${reindexed.length} registros (${totalUnid} cenas · S/ ${formatFixed(totalSol)}).`,
+        'success'
       );
+    } catch {
+      onNotify('Ocurrió un error al auditar el archivo seleccionado.', 'error');
     }
+  };
 
-    // Liberar la mesa
-    updateMesa(mesaActiva.id, (m) => ({
-      ...m,
-      estado: 'LIBRE',
-      paxAdultos: 0,
-      paxExtranjeros: 0,
-      paxLiberados: 0,
-      notaTalonario: '',
-      agenciaId: undefined,
-      reservaId: undefined,
-      usarTarifaAgencia: false,
-      abiertaEn: undefined,
-      lineas: [],
-      descuentoMonto: 0,
-      observaciones: '',
-    }));
+  const handleEditRow = (
+    id: string,
+    patch: Partial<{ recibo: string; fechaDisplay: string; tipo: TipoComensalLote; cantidad: number; nombresPasajeros: string }>
+  ) => {
+    setRegistros((prev) =>
+      prev.map((row) => {
+        if (row.id !== id) return row;
+        let nextISO = row.fechaISO;
+        let nextDisp = row.fechaDisplay;
+        let nextAlerta = row.alertaFecha;
 
-    if (autoImprimir80mm) {
-      nuevosComprobantes.forEach((comp, i) => {
-        const tk = nuevosTickets[i];
-        const blob = generateTicket80mmPdfBlob(comp, penaCfg, emisorGeneral, tk);
-        triggerDownload(blob, `Ticket_80mm_${tk.serieNumero}.pdf`);
-      });
-    }
-
-    setShowCheckoutModal(false);
-    onNotify(
-      `Se emitieron ${nuevosTickets.length} comprobante(s) SEE (${nuevosTickets
-        .map((t) => t.serieNumero)
-        .join(', ')}) sincronizados con tu Bandeja y Reportes.`,
-      'success'
+        if (patch.fechaDisplay !== undefined) {
+          const pf = parseFechaCenaRobusta(patch.fechaDisplay);
+          nextISO = pf.fechaISO;
+          nextDisp = pf.fechaDisplay;
+          nextAlerta = pf.alertaFecha;
+        }
+        return recalcularFilaCena(
+          {
+            ...row,
+            ...patch,
+            fechaISO: nextISO,
+            fechaDisplay: nextDisp,
+            alertaFecha: nextAlerta,
+          },
+          cfg
+        );
+      })
     );
   };
 
-  // Cargar Escenario Demo de una Noche de Función Real
-  const handleCargarDemoNocheShow = () => {
-    const base = createInitialMesas();
-    const ag1 = agencias[0];
-    base[0] = {
-      ...base[0],
-      estado: 'OCUPADA',
-      paxAdultos: 4,
-      paxExtranjeros: 4,
-      mozo: 'Carlos M.',
-      notaTalonario: 'C-104',
-      abiertaEn: new Date().toISOString(),
-      lineas: [
-        {
-          id: crypto.randomUUID(),
-          productoId: 'prod-2',
-          codigo: 'SHOW-002',
-          nombre: 'Paquete Cena Show VIP Degustación (Escenario)',
-          unidad: 'ZZ',
-          cantidad: 4,
-          precioUnitario: 165,
-          afectacion: '10',
-          pagador: 'DIRECTO',
-        },
-        {
-          id: crypto.randomUUID(),
-          productoId: 'prod-9',
-          codigo: 'BAR-001',
-          nombre: 'Pisco Sour Catedral',
-          unidad: 'NIU',
-          cantidad: 4,
-          precioUnitario: 32,
-          afectacion: '10',
-          pagador: 'DIRECTO',
-        },
-      ],
-    };
+  const handleAddManualRow = () => {
+    const nextIdx = registros.length + 1;
+    const hoyDisp = hoyPeru.split('-').reverse().join('/');
+    const pf = parseFechaCenaRobusta(hoyDisp);
+    const nuevo = recalcularFilaCena(
+      {
+        id: crypto.randomUUID(),
+        indice: nextIdx,
+        recibo: String(600 + nextIdx).padStart(6, '0'),
+        fechaRaw: hoyDisp,
+        fechaISO: pf.fechaISO,
+        fechaDisplay: pf.fechaDisplay,
+        tipo: 'PASAJERO',
+        prefijoGuia: cfg.estiloPrefijoGuia,
+        cantidad: 2,
+        nombresPasajeros: 'NOMBRE PASAJERO',
+        descripcionSunat: '',
+        emitido: false,
+      },
+      cfg
+    );
+    setRegistros((prev) => [nuevo, ...prev]);
+  };
 
-    if (ag1) {
-      base[7] = {
-        ...base[7],
-        estado: 'PRECUENTA',
-        paxAdultos: 10,
-        paxExtranjeros: 10,
-        paxLiberados: 1,
-        mozo: 'Lucía R.',
-        notaTalonario: 'C-108',
-        agenciaId: ag1.id,
-        usarTarifaAgencia: true,
-        abiertaEn: new Date().toISOString(),
-        lineas: [
-          {
-            id: crypto.randomUUID(),
-            productoId: 'prod-1',
-            codigo: 'SHOW-001',
-            nombre: 'Paquete Cena + Show Folklórico Clásico',
-            unidad: 'ZZ',
-            cantidad: 10,
-            precioUnitario: ag1.tarifaCenaShowPax,
-            afectacion: '10',
-            pagador: 'AGENCIA',
+  const handlePreviewSampleInvoicePdf = async () => {
+    if (!comprobantesCola.length) {
+      onNotify('Primero carga registros para previsualizar el PDF de Factura SUNAT.', 'error');
+      return;
+    }
+    const sampleComp = comprobantesCola[0];
+    const calc = calculateComprobante(sampleComp);
+    const docId = `${sampleComp.serieSunat}-${sampleComp.numeroSunat}`;
+    const qr = `${emisorEfectivo.ruc}|01|${sampleComp.serieSunat}|${sampleComp.numeroSunat}|${formatFixed(calc.igvTotal)}|${formatFixed(calc.importeTotal)}|${sampleComp.fechaEmisionSunat}|6|${sampleComp.numeroDocCliente}|VISTA_PREVIA_HASH|`;
+    const blob = await generateOfficialElectronicInvoicePdfBlob({
+      rec: sampleComp,
+      emisor: emisorEfectivo,
+      docId,
+      digestValue: 'PREVISUALIZACION-PLANTILLA-OFICIAL-SUNAT',
+      qrText: qr,
+      environment: 'BETA',
+      cdrDescription: 'Vista previa de validación de formato (Idéntico a Factura SUNAT)',
+    });
+    triggerDownload(blob, `Vista_Previa_Factura_${docId}.pdf`);
+    onNotify(`PDF de Factura ${docId} descargado para verificar formato, descripción e IGV ${cfg.tasaIgv}%.`, 'success');
+  };
+
+  // =========================================================================
+  // CERTIFICADO DIGITAL .P12 Y ENVÍO SECUENCIAL SOAP SENDBILL (BETA / PROD)
+  // =========================================================================
+
+  const handleSelectP12File = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    setP12RawBytes(bytes);
+    setP12FileName(file.name);
+    setCertError('');
+    setCertMeta(null);
+    e.target.value = '';
+    onNotify(`Archivo "${file.name}" seleccionado. Ingresa su contraseña y pulsa "Desbloquear Certificado .p12".`, 'info');
+  };
+
+  const handleUnlockP12 = () => {
+    if (!p12RawBytes) {
+      onNotify('Primero selecciona tu archivo certificado.p12.', 'error');
+      return;
+    }
+    try {
+      const meta = unlockPkcs12Certificate(p12RawBytes, p12Password);
+      setCertMeta(meta);
+      setCertError('');
+      if (meta.rucDetected && meta.rucDetected !== cfg.rucEmisor) {
+        updateCfgAndRecalc({ rucEmisor: meta.rucDetected });
+      }
+      onNotify(`¡Certificado Digital verificado! Titular: ${meta.subjectCN} (vence ${meta.validTo}).`, 'success');
+    } catch (err) {
+      setCertMeta(null);
+      const msg = err instanceof Error ? err.message : 'Contraseña incorrecta o archivo .p12 inválido.';
+      setCertError(msg);
+      onNotify('No se pudo abrir el .p12. Verifica la contraseña del certificado.', 'error');
+    }
+  };
+
+  const handleActivateDemoBetaCert = () => {
+    const demoMeta = generateSelfSignedBetaCertificate(
+      cfg.rucEmisor || '10459037336',
+      cfg.razonSocialEmisor || 'ROCA SANCA ESTHER ROSARIO'
+    );
+    setCertMeta(demoMeta);
+    setCertError('');
+    setEnvironment('BETA');
+    onNotify('Certificado temporal para Pruebas BETA activado. Puedes probar el envío a SUNAT Beta ahora mismo.', 'success');
+  };
+
+  /**
+   * Ejecuta la firma XMLDSig + empaquetado ZIP + envío SOAP sendBill secuencialmente (1 por 1, jamás Promise.all!).
+   * Si soloCanario = true, procesa únicamente la primera factura del lote.
+   */
+  const ejecutarColaSecuencialSendBill = async (soloCanario: boolean) => {
+    if (!comprobantesCola.length) {
+      onNotify('No hay facturas preparadas en la cola. Carga primero tu Excel o PDF en el Paso 1.', 'error');
+      return;
+    }
+    if (!certMeta) {
+      onNotify('Primero desbloquea tu Certificado Digital .p12 (o activa el Certificado Demo si estás en BETA).', 'error');
+      return;
+    }
+    if (certMeta.isExpired && environment === 'PRODUCCION') {
+      onNotify(`Tu certificado .p12 venció el ${certMeta.validTo}. Renuévalo antes de emitir en Producción.`, 'error');
+      return;
+    }
+    if (!serieValidaSendBill) {
+      onNotify(
+        `En envío directo con Certificado Digital (sendBill), la serie de Factura debe iniciar con "F" (ej. F001, no ${cfg.serieFactura}). Corrígela arriba.`,
+        'error'
+      );
+      return;
+    }
+
+    // Regla Obligatoria #3: En Producción bloquear si la Fecha de Emisión está fuera de la ventana legal SUNAT
+    if (environment === 'PRODUCCION' && !validacionFechaLegal.valida) {
+      onNotify(validacionFechaLegal.mensaje, 'error');
+      return;
+    }
+
+    // Regla Obligatoria #2: En Producción exigir primero el Vuelo Canario antes de lanzar un lote masivo
+    if (environment === 'PRODUCCION' && !soloCanario && !canaryVerifiedProd && comprobantesCola.length > 1) {
+      onNotify(
+        'Seguridad obligatoria: Antes de emitir el lote completo en PRODUCCIÓN, ejecuta primero el "Vuelo Canario (1 sola factura)" y verifica ResponseCode = 0.',
+        'error'
+      );
+      return;
+    }
+
+    if (environment === 'PRODUCCION' && !prodUnlockedConfirm) {
+      onNotify('Marca la casilla de confirmación de Entorno REAL de Producción antes de transmitir.', 'error');
+      return;
+    }
+
+    const targets = soloCanario ? [comprobantesCola[0]] : comprobantesCola;
+    stopQueueRef.current = false;
+    setQueueRunning(true);
+    setQueueProgress({ done: 0, total: targets.length, currentDoc: `${targets[0].serieSunat}-${targets[0].numeroSunat}` });
+
+    const nuevosAceptadosParaBandeja: ComprobanteRecord[] = [];
+    let aceptadasCount = 0;
+    let rechazadasCount = 0;
+
+    // REGLA OBLIGATORIA #1: COLA SECUENCIAL ESTRICTA (for...of 1 por 1 con pausa controlada entre envíos)
+    for (let i = 0; i < targets.length; i++) {
+      if (stopQueueRef.current) {
+        onNotify(`Cola pausada manualmente en el comprobante ${i} de ${targets.length}.`, 'info');
+        break;
+      }
+
+      const comp = targets[i];
+      const corrInt = parseInt(comp.numeroSunat, 10) || cfg.correlativoInicial + i;
+      const calc = calculateComprobante(comp);
+
+      try {
+        // 1. Construir XML UBL 2.1 canónico
+        const ubl = buildCanonicalUnsignedUbl21({
+          rec: comp,
+          emisor: emisorEfectivo,
+          serieOverride: cfg.serieFactura,
+          correlativoOverride: corrInt,
+        });
+
+        setQueueProgress({ done: i, total: targets.length, currentDoc: ubl.docId });
+
+        const [seriePart, numPart] = ubl.docId.split('-');
+        const fileBaseName = `${ubl.rucEmisor}-${ubl.tipoDoc}-${ubl.docId}`;
+
+        // 2. Firmar digitalmente con el Certificado .p12 (Exclusive C14N + RSA-SHA256) y comprimir .ZIP
+        const signedPkg = await signUblXmlAndPackZip({
+          unsignedBodyC14n: ubl.unsignedBodyC14n,
+          fileBaseName,
+          docId: ubl.docId,
+          certMeta,
+          qrMeta: {
+            rucEmisor: ubl.rucEmisor,
+            tipoDoc: ubl.tipoDoc,
+            serie: seriePart,
+            numero: numPart,
+            igvStr: ubl.igvTotalStr,
+            totalStr: ubl.importeTotalStr,
+            fechaISO: comp.fechaEmisionSunat,
+            tipoDocCliente: comp.tipoDocCliente,
+            docCliente: comp.numeroDocCliente,
           },
+        });
+
+        // 3. Transmitir a SUNAT vía SOAP sendBill (1 petición a la vez)
+        const resp = await fetch('/api/sunat-direct', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            environment,
+            method: 'sendBill',
+            ruc: ubl.rucEmisor,
+            usuarioSol: environment === 'BETA' ? 'MODDATOS' : usuarioSolSecundario,
+            claveSol: environment === 'BETA' ? 'moddatos' : claveSolSecundaria,
+            zipFileName: signedPkg.zipFileName,
+            zipBase64: signedPkg.zipBase64,
+          }),
+        });
+
+        const data = (await resp.json()) as {
+          ok: boolean;
+          cdrZipBase64?: string;
+          faultCode?: string;
+          faultString?: string;
+          error?: string;
+        };
+
+        if (data.ok && data.cdrZipBase64) {
+          const cdr = await parseSunatCdrZipBase64(data.cdrZipBase64);
+          const itemRes: EmisionDirectaItemResult = {
+            comprobanteId: comp.id,
+            docId: ubl.docId,
+            notaRef: comp.notaInterna,
+            environment,
+            status: cdr.accepted ? 'ACEPTADA' : 'RECHAZADA',
+            responseCode: cdr.responseCode,
+            description: cdr.description,
+            notes: cdr.notes,
+            digestValue: signedPkg.digestValue,
+            qrText: signedPkg.qrText,
+            signedXml: signedPkg.signedXml,
+            xmlFileName: signedPkg.xmlFileName,
+            cdrZipBase64: data.cdrZipBase64,
+            importeTotal: calc.importeTotal,
+            igvTotal: calc.igvTotal,
+            fechaEmision: comp.fechaEmisionSunat,
+            rucCliente: comp.numeroDocCliente,
+            razonSocialCliente: comp.razonSocialCliente,
+            recordSnapshot: { ...comp, serieSunat: seriePart, numeroSunat: numPart },
+            timestamp: new Date().toISOString(),
+          };
+
+          setEmisionResults((prev) => [itemRes, ...prev.filter((x) => !(x.docId === ubl.docId && x.environment === environment))]);
+
+          if (cdr.accepted) {
+            aceptadasCount++;
+            if (environment === 'PRODUCCION' && soloCanario) {
+              setCanaryVerifiedProd(true);
+            }
+            if (environment === 'PRODUCCION') {
+              nuevosAceptadosParaBandeja.push({
+                ...comp,
+                serieSunat: seriePart,
+                numeroSunat: numPart,
+                estado: 'EMITIDO',
+                apiResponse: {
+                  provider: 'SUNAT Directo (.p12)',
+                  codigoHash: signedPkg.digestValue,
+                  aceptadaSunat: true,
+                  enviadoEn: new Date().toISOString(),
+                },
+              });
+            }
+          } else {
+            rechazadasCount++;
+          }
+        } else {
+          rechazadasCount++;
+          const errDesc = data.faultString || data.error || 'Error SOAP devuelto por SUNAT';
+          const failRes: EmisionDirectaItemResult = {
+            comprobanteId: comp.id,
+            docId: ubl.docId,
+            notaRef: comp.notaInterna,
+            environment,
+            status: 'RECHAZADA',
+            responseCode: data.faultCode || 'SOAP_ERR',
+            description: errDesc,
+            notes: [],
+            digestValue: signedPkg.digestValue,
+            qrText: signedPkg.qrText,
+            signedXml: signedPkg.signedXml,
+            xmlFileName: signedPkg.xmlFileName,
+            importeTotal: calc.importeTotal,
+            igvTotal: calc.igvTotal,
+            fechaEmision: comp.fechaEmisionSunat,
+            rucCliente: comp.numeroDocCliente,
+            razonSocialCliente: comp.razonSocialCliente,
+            recordSnapshot: { ...comp, serieSunat: seriePart, numeroSunat: numPart },
+            timestamp: new Date().toISOString(),
+          };
+          setEmisionResults((prev) => [failRes, ...prev]);
+        }
+      } catch (err) {
+        rechazadasCount++;
+        const msg = err instanceof Error ? err.message : 'Fallo local al firmar/enviar';
+        onNotify(`Error en ${comp.notaInterna}: ${msg}`, 'error');
+      }
+
+      setQueueProgress({ done: i + 1, total: targets.length, currentDoc: `${comp.serieSunat}-${comp.numeroSunat}` });
+
+      // Pausa secuencial obligatoria entre envíos (300–1000 ms) para proteger correlativos y conexión SOAP SUNAT
+      if (i < targets.length - 1 && !stopQueueRef.current) {
+        await new Promise((r) => setTimeout(r, Math.max(300, pausaMsCola)));
+      }
+    }
+
+    if (nuevosAceptadosParaBandeja.length > 0) {
+      onRegisterComprobantes(nuevosAceptadosParaBandeja);
+      // Avanzar correlativo inicial automáticamente en Producción para no repetir numeración
+      updateCfgAndRecalc({ correlativoInicial: cfg.correlativoInicial + nuevosAceptadosParaBandeja.length });
+    }
+
+    setQueueRunning(false);
+    onNotify(
+      `Proceso [${environment}] finalizado: ${aceptadasCount} aceptada(s) con CDR 0 y ${rechazadasCount} observada(s).`,
+      aceptadasCount > 0 && rechazadasCount === 0 ? 'success' : 'info'
+    );
+  };
+
+  // Descargar paquete completo .ZIP de XMLs firmados + CDRs SUNAT + PDFs con QR
+  const handleDownloadFullResultsBundleZip = async () => {
+    const list = emisionResults.filter((r) => r.environment === environment);
+    if (!list.length) {
+      onNotify(`No hay comprobantes emitidos en ${environment} para empaquetar.`, 'error');
+      return;
+    }
+
+    const zip = new JSZip();
+    for (const item of list) {
+      zip.file(`01_XML_Firmados/${item.xmlFileName}`, item.signedXml);
+      if (item.cdrZipBase64) {
+        zip.file(`02_CDR_SUNAT/R-${item.xmlFileName.replace(/\.xml$/i, '.zip')}`, item.cdrZipBase64, {
+          base64: true,
+        });
+      }
+      const pdfBlob = await generateOfficialElectronicInvoicePdfBlob({
+        rec: item.recordSnapshot,
+        emisor: emisorEfectivo,
+        docId: item.docId,
+        digestValue: item.digestValue,
+        qrText: item.qrText,
+        environment: item.environment,
+        cdrDescription: item.description,
+      });
+      zip.file(`03_PDF_Representacion_QR/${item.docId}_${item.notaRef}.pdf`, await pdfBlob.arrayBuffer());
+    }
+
+    const outBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+    triggerDownload(outBlob, `SUNAT_${environment}_XML_CDR_PDF_${list.length}_Docs.zip`);
+    onNotify(`Paquete .ZIP con XMLs firmados, CDRs y PDFs con QR descargado (${list.length} comprobantes).`, 'success');
+  };
+
+  // =========================================================================
+  // REGLA OBLIGATORIA #4: NOTA DE CRÉDITO (07) Y COMUNICACIÓN DE BAJA (RA)
+  // =========================================================================
+
+  const handleEmitirNotaCreditoDirecta = async (sourceItem: EmisionDirectaItemResult) => {
+    if (!certMeta) {
+      onNotify('Desbloquea primero tu Certificado Digital .p12 en la Pestaña 2.', 'error');
+      return;
+    }
+    setProcessingAnulacion(true);
+    try {
+      const ncRecord: ComprobanteRecord = {
+        ...sourceItem.recordSnapshot,
+        id: crypto.randomUUID(),
+        tipoComprobante: '07',
+        fechaEmisionSunat: hoyPeru,
+      };
+
+      const ubl = buildCanonicalUnsignedUbl21({
+        rec: ncRecord,
+        emisor: emisorEfectivo,
+        serieOverride: ncSerie,
+        correlativoOverride: ncCorrelativo,
+        notaCreditoRef: {
+          serieNumeroModificado: sourceItem.docId,
+          tipoDocModificado: '01',
+          codMotivo: ncMotivoCod,
+          sustento: ncSustento,
+        },
+      });
+
+      const [sPart, nPart] = ubl.docId.split('-');
+      const fileBaseName = `${ubl.rucEmisor}-07-${ubl.docId}`;
+      const signedPkg = await signUblXmlAndPackZip({
+        unsignedBodyC14n: ubl.unsignedBodyC14n,
+        fileBaseName,
+        docId: ubl.docId,
+        certMeta,
+        qrMeta: {
+          rucEmisor: ubl.rucEmisor,
+          tipoDoc: '07',
+          serie: sPart,
+          numero: nPart,
+          igvStr: ubl.igvTotalStr,
+          totalStr: ubl.importeTotalStr,
+          fechaISO: hoyPeru,
+          tipoDocCliente: ncRecord.tipoDocCliente,
+          docCliente: ncRecord.numeroDocCliente,
+        },
+      });
+
+      const resp = await fetch('/api/sunat-direct', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          environment: sourceItem.environment,
+          method: 'sendBill',
+          ruc: ubl.rucEmisor,
+          usuarioSol: sourceItem.environment === 'BETA' ? 'MODDATOS' : usuarioSolSecundario,
+          claveSol: sourceItem.environment === 'BETA' ? 'moddatos' : claveSolSecundaria,
+          zipFileName: signedPkg.zipFileName,
+          zipBase64: signedPkg.zipBase64,
+        }),
+      });
+      const data = (await resp.json()) as { ok: boolean; cdrZipBase64?: string; faultString?: string; error?: string };
+
+      if (data.ok && data.cdrZipBase64) {
+        const cdr = await parseSunatCdrZipBase64(data.cdrZipBase64);
+        const resNc: EmisionDirectaItemResult = {
+          comprobanteId: ncRecord.id,
+          docId: ubl.docId,
+          notaRef: `NC->${sourceItem.docId}`,
+          environment: sourceItem.environment,
+          status: cdr.accepted ? 'ACEPTADA' : 'RECHAZADA',
+          responseCode: cdr.responseCode,
+          description: `${cdr.description} (Anula ${sourceItem.docId})`,
+          notes: cdr.notes,
+          digestValue: signedPkg.digestValue,
+          qrText: signedPkg.qrText,
+          signedXml: signedPkg.signedXml,
+          xmlFileName: signedPkg.xmlFileName,
+          cdrZipBase64: data.cdrZipBase64,
+          importeTotal: sourceItem.importeTotal,
+          igvTotal: sourceItem.igvTotal,
+          fechaEmision: hoyPeru,
+          rucCliente: sourceItem.rucCliente,
+          razonSocialCliente: sourceItem.razonSocialCliente,
+          recordSnapshot: { ...ncRecord, serieSunat: sPart, numeroSunat: nPart },
+          timestamp: new Date().toISOString(),
+        };
+        setEmisionResults((prev) => [resNc, ...prev]);
+        setNcCorrelativo((c) => c + 1);
+        onNotify(`Nota de Crédito ${ubl.docId} procesada (${cdr.description}).`, cdr.accepted ? 'success' : 'error');
+      } else {
+        onNotify(`Rechazo en Nota de Crédito: ${data.faultString || data.error || 'Error SOAP'}`, 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Error generando Nota de Crédito.', 'error');
+    } finally {
+      setProcessingAnulacion(false);
+    }
+  };
+
+  const handleEnviarComunicacionBaja = async (sourceItem: EmisionDirectaItemResult) => {
+    if (!certMeta) {
+      onNotify('Desbloquea primero tu Certificado Digital .p12 en la Pestaña 2.', 'error');
+      return;
+    }
+    setProcessingAnulacion(true);
+    try {
+      const [serie, numero] = sourceItem.docId.split('-');
+      const voided = buildCanonicalVoidedDocumentsXml({
+        emisor: emisorEfectivo,
+        fechaEmisionComprobantes: sourceItem.fechaEmision,
+        fechaGeneracionBaja: hoyPeru,
+        correlativoBaja: bajaCorrelativo,
+        itemsBaja: [
           {
-            id: crypto.randomUUID(),
-            productoId: 'prod-10',
-            codigo: 'BAR-002',
-            nombre: 'Chilcano de Pisco Quebranta',
-            unidad: 'NIU',
-            cantidad: 5,
-            precioUnitario: 26,
-            afectacion: '10',
-            pagador: 'DIRECTO',
+            tipoDoc: '01',
+            serie,
+            numero,
+            motivo: bajaMotivo,
           },
         ],
-      };
-    }
+      });
 
-    base[3] = {
-      ...base[3],
-      estado: 'OCUPADA',
-      paxAdultos: 3,
-      paxExtranjeros: 0,
-      mozo: 'Diego T.',
-      notaTalonario: 'C-112',
-      abiertaEn: new Date().toISOString(),
-      lineas: [
-        {
-          id: crypto.randomUUID(),
-          productoId: 'prod-3',
-          codigo: 'COV-001',
-          nombre: 'Entrada / Cover Espectáculo Folklórico',
-          unidad: 'ZZ',
-          cantidad: 3,
-          precioUnitario: 50,
-          afectacion: '10',
-          pagador: 'DIRECTO',
-        },
-        {
-          id: crypto.randomUUID(),
-          productoId: 'prod-7',
-          codigo: 'PIQ-001',
-          nombre: 'Ronda Criolla para Compartir (Anticuchos, Tequeños, Causa)',
-          unidad: 'NIU',
-          cantidad: 1,
-          precioUnitario: 85,
-          afectacion: '10',
-          pagador: 'DIRECTO',
-        },
-        {
-          id: crypto.randomUUID(),
-          productoId: 'prod-11',
-          codigo: 'BAR-003',
-          nombre: 'Jarra de Chicha Morada Natural (1 L)',
-          unidad: 'NIU',
-          cantidad: 1,
-          precioUnitario: 25,
-          afectacion: '10',
-          pagador: 'DIRECTO',
-        },
-      ],
-    };
+      const fileBaseName = `${voided.rucEmisor}-${voided.docId}`;
+      const signedPkg = await signUblXmlAndPackZip({
+        unsignedBodyC14n: voided.unsignedBodyC14n,
+        fileBaseName,
+        docId: voided.docId,
+        certMeta,
+      });
 
-    setMesas(base);
-    setSelectedMesaId(base[7].id);
-    if (ag1 && reservas.length === 0) {
-      setReservas([
-        {
-          id: 'res-demo-1',
-          fechaFuncion: hoy,
-          turnoHora: '20:00',
-          codigoFile: 'FILE-CUS-891',
-          nombreGrupo: 'Grupo Francés Andes 12p',
-          agenciaId: ag1.id,
-          paxConfirmados: 12,
-          paxLiberadosTc: 1,
-          tarifaPorPax: ag1.tarifaCenaShowPax,
-          mesaAsignadaId: 'mesa-9',
-          adelantoPagado: 0,
-          estado: 'CONFIRMADA',
-          notas: '1 vegetariano sin lácteos',
+      const resp = await fetch('/api/sunat-direct', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          environment: sourceItem.environment,
+          method: 'sendSummary',
+          ruc: voided.rucEmisor,
+          usuarioSol: sourceItem.environment === 'BETA' ? 'MODDATOS' : usuarioSolSecundario,
+          claveSol: sourceItem.environment === 'BETA' ? 'moddatos' : claveSolSecundaria,
+          zipFileName: signedPkg.zipFileName,
+          zipBase64: signedPkg.zipBase64,
+        }),
+      });
+
+      const data = (await resp.json()) as { ok: boolean; ticket?: string; faultString?: string; error?: string };
+      if (data.ok && data.ticket) {
+        const nuevoTicket: BajaTicketRecord = {
+          id: crypto.randomUUID(),
+          docId: voided.docId,
+          environment: sourceItem.environment,
+          ticket: data.ticket,
+          comprobantesAfectados: [sourceItem.docId],
+          estado: 'TICKET_RECIBIDO',
+          mensaje: `Ticket SUNAT ${data.ticket} recibido. Pulsa "Consultar Ticket" para recoger el CDR.`,
+          signedXml: signedPkg.signedXml,
           creadoEn: new Date().toISOString(),
-        },
-      ]);
+        };
+        setBajasList((prev) => [nuevoTicket, ...prev]);
+        setBajaCorrelativo((c) => c + 1);
+        onNotify(`Comunicación de Baja ${voided.docId} enviada. Ticket: ${data.ticket}`, 'success');
+      } else {
+        onNotify(`Error en Comunicación de Baja: ${data.faultString || data.error || 'Sin ticket'}`, 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Error enviando Comunicación de Baja.', 'error');
+    } finally {
+      setProcessingAnulacion(false);
     }
-    onNotify('Función de demostración cargada (Mesa VIP, Grupo de Agencia con Extras y Salón).', 'success');
   };
 
-  // Crear Reserva de Grupo / Voucher Agencia
-  const handleCrearReserva = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!resGrupo.trim() || resPax <= 0) {
-      onNotify('Ingresa el nombre del grupo/reserva y cantidad de Pax.', 'error');
-      return;
+  const handleConsultarTicketBaja = async (baja: BajaTicketRecord) => {
+    setProcessingAnulacion(true);
+    try {
+      const resp = await fetch('/api/sunat-direct', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          environment: baja.environment,
+          method: 'getStatus',
+          ruc: emisorEfectivo.ruc,
+          usuarioSol: baja.environment === 'BETA' ? 'MODDATOS' : usuarioSolSecundario,
+          claveSol: baja.environment === 'BETA' ? 'moddatos' : claveSolSecundaria,
+          ticket: baja.ticket,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok: boolean;
+        statusCode?: string;
+        cdrZipBase64?: string;
+        faultString?: string;
+      };
+      if (data.cdrZipBase64) {
+        const cdr = await parseSunatCdrZipBase64(data.cdrZipBase64);
+        setBajasList((prev) =>
+          prev.map((x) =>
+            x.id === baja.id
+              ? {
+                  ...x,
+                  estado: cdr.accepted ? 'ACEPTADA_CDR' : 'RECHAZADA',
+                  mensaje: cdr.description,
+                  cdrZipBase64: data.cdrZipBase64,
+                }
+              : x
+          )
+        );
+        onNotify(`Estado Baja ${baja.docId}: ${cdr.description}`, cdr.accepted ? 'success' : 'error');
+      } else {
+        onNotify(`SUNAT respondió código ${data.statusCode || '-'} (${data.faultString || 'En proceso'}).`, 'info');
+      }
+    } catch {
+      onNotify('Error consultando el ticket en SUNAT.', 'error');
+    } finally {
+      setProcessingAnulacion(false);
     }
-    const nueva: ReservaShowPena = {
-      id: crypto.randomUUID(),
-      fechaFuncion: resFecha,
-      turnoHora: resHora,
-      codigoFile: resFile.trim().toUpperCase() || `VOU-${reservas.length + 101}`,
-      nombreGrupo: resGrupo.trim(),
-      agenciaId: resAgenciaId || undefined,
-      paxConfirmados: resPax,
-      paxLiberadosTc: resTc,
-      tarifaPorPax: resTarifa,
-      mesaAsignadaId: resMesaId || undefined,
-      adelantoPagado: 0,
-      estado: 'CONFIRMADA',
-      notas: '',
-      creadoEn: new Date().toISOString(),
-    };
-    setReservas((prev) => [nueva, ...prev]);
-    if (resMesaId) {
-      updateMesa(resMesaId, (m) => ({
-        ...m,
-        estado: m.estado === 'LIBRE' ? 'RESERVADA' : m.estado,
-        agenciaId: resAgenciaId || m.agenciaId,
-        reservaId: nueva.id,
-        paxAdultos: resPax,
-        paxLiberados: resTc,
-      }));
-    }
-    setResFile('');
-    setResGrupo('');
-    onNotify(`Reserva "${nueva.nombreGrupo}" (${nueva.codigoFile}) registrada.`, 'success');
   };
 
-  const handleAbrirMesaDesdeReserva = (res: ReservaShowPena) => {
-    const targetMesa =
-      mesas.find((m) => m.id === res.mesaAsignadaId && m.estado !== 'OCUPADA') ||
-      mesas.find((m) => m.estado === 'LIBRE');
-    if (!targetMesa) {
-      onNotify('No hay mesas libres disponibles en este momento.', 'error');
-      return;
-    }
-    const paqueteBase = carta.find((p) => p.categoria === 'PAQUETES_SHOW') || DEFAULT_CARTA_PENA[0];
-    updateMesa(targetMesa.id, (m) => ({
-      ...m,
-      estado: 'OCUPADA',
-      paxAdultos: res.paxConfirmados,
-      paxExtranjeros: res.agenciaId ? res.paxConfirmados : 0,
-      paxLiberados: res.paxLiberadosTc,
-      agenciaId: res.agenciaId,
-      reservaId: res.id,
-      usarTarifaAgencia: Boolean(res.agenciaId),
-      notaTalonario: res.codigoFile,
-      abiertaEn: new Date().toISOString(),
-      lineas: [
-        {
-          id: crypto.randomUUID(),
-          productoId: paqueteBase.id,
-          codigo: paqueteBase.codigo,
-          nombre: `${paqueteBase.nombre} (File ${res.codigoFile})`,
-          unidad: 'ZZ',
-          cantidad: res.paxConfirmados,
-          precioUnitario: res.tarifaPorPax,
-          afectacion: '10',
-          pagador: res.agenciaId ? 'AGENCIA' : 'DIRECTO',
-        },
-      ],
-    }));
-    setReservas((prev) => prev.map((r) => (r.id === res.id ? { ...r, estado: 'EN_SALON', mesaAsignadaId: targetMesa.id } : r)));
-    setSelectedMesaId(targetMesa.id);
-    setSubTab('SALON');
-    onNotify(`Grupo "${res.nombreGrupo}" ubicado en ${targetMesa.codigo} con paquete cargado.`, 'success');
-  };
-
-  const handleLiquidarVouchersSeleccionados = () => {
-    const elegidas = reservas.filter((r) => selectedVoucherIds.includes(r.id));
-    if (!elegidas.length) {
-      onNotify('Selecciona uno o más vouchers de una misma agencia para consolidar.', 'info');
-      return;
-    }
-    const agId = elegidas[0].agenciaId;
-    if (!agId || elegidas.some((e) => e.agenciaId !== agId)) {
-      onNotify('Todos los vouchers seleccionados deben pertenecer a la misma Agencia Turística.', 'error');
-      return;
-    }
-    const agencia = agencias.find((a) => a.id === agId);
-    if (!agencia) return;
-
-    const corr = penaCfg.correlativoFacturaSee;
-    const { comprobante, ticket } = buildFacturaConsolidadaAgencia({
-      agencia,
-      reservas: elegidas,
-      penaConfig: penaCfg,
-      correlativoFactura: corr,
+  // Filtrado y paginación ligera de registros en Paso 1
+  const registrosFiltrados = useMemo(() => {
+    const q = searchRow.trim().toLowerCase();
+    return registros.filter((r) => {
+      if (filterTipo === 'PASAJERO' && r.tipo !== 'PASAJERO') return false;
+      if (filterTipo === 'GUIA' && r.tipo !== 'GUIA') return false;
+      if (filterTipo === 'ALERTAS' && !r.alertaFecha) return false;
+      if (!q) return true;
+      return (
+        r.recibo.toLowerCase().includes(q) ||
+        r.nombresPasajeros.toLowerCase().includes(q) ||
+        r.descripcionSunat.toLowerCase().includes(q) ||
+        r.fechaDisplay.includes(q)
+      );
     });
+  }, [registros, filterTipo, searchRow]);
 
-    setPenaCfg((prev) => ({ ...prev, correlativoFacturaSee: corr + 1 }));
-    setTickets((prev) => [ticket, ...prev]);
-    onRegisterComprobantes([comprobante]);
-    setReservas((prev) =>
-      prev.map((r) =>
-        selectedVoucherIds.includes(r.id)
-          ? { ...r, estado: 'LIQUIDADA', comprobanteId: comprobante.id }
-          : r
-      )
-    );
-    setSelectedVoucherIds([]);
-    onNotify(
-      `Factura consolidada ${ticket.serieNumero} por ${formatMoney(ticket.importeTotal)} generada para ${agencia.nombreComercial}.`,
-      'success'
-    );
+  const PAGE_SIZE = 80;
+  const totalPages = Math.max(1, Math.ceil(registrosFiltrados.length / PAGE_SIZE));
+  const safePage = Math.min(rowPage, totalPages - 1);
+  const pageRows = registrosFiltrados.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const copyQuick = (key: string, val: string) => {
+    navigator.clipboard.writeText(val);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1400);
   };
 
-  const handleCrearAgencia = (e: React.FormEvent) => {
-    e.preventDefault();
-    const vr = validarRucPeru(agRuc);
-    if (!vr.valido) {
-      onNotify(vr.motivo || 'RUC inválido', 'error');
-      return;
-    }
-    if (!agRazon.trim()) {
-      onNotify('Ingresa la Razón Social de la agencia.', 'error');
-      return;
-    }
-    const nueva: AgenciaTuristica = {
-      id: crypto.randomUUID(),
-      ruc: agRuc.replace(/\D/g, ''),
-      razonSocial: agRazon.trim(),
-      nombreComercial: agComercial.trim() || agRazon.trim().slice(0, 20),
-      contactoGuia: '',
-      telefono: '',
-      email: '',
-      direccion: '',
-      tarifaCenaShowPax: parseFloat(agTarifa) || 90,
-      condicionPago: agCondicion,
-      diasCredito: agCondicion === 'CREDITO' ? 15 : 0,
-      comisionPct: 0,
-    };
-    setAgencias((prev) => [nueva, ...prev]);
-    setAgRuc('');
-    setAgRazon('');
-    setAgComercial('');
-    onNotify(`Agencia "${nueva.nombreComercial}" registrada.`, 'success');
-  };
-
-  const handleCrearProductoCarta = (e: React.FormEvent) => {
-    e.preventDefault();
-    const pub = parseFloat(pPub);
-    if (!pNombre.trim() || !Number.isFinite(pub) || pub <= 0) {
-      onNotify('Ingresa nombre y precio público válido.', 'error');
-      return;
-    }
-    const ag = parseFloat(pAg);
-    const nuevo: ProductoCartaPena = {
-      id: crypto.randomUUID(),
-      codigo: pCodigo.trim().toUpperCase() || `ITEM-${carta.length + 1}`,
-      nombre: pNombre.trim(),
-      categoria: pCat,
-      unidad: pCat === 'PAQUETES_SHOW' || pCat === 'ENTRADAS_COVER' || pCat === 'EVENTOS_OTROS' ? 'ZZ' : 'NIU',
-      precioPublico: pub,
-      precioAgencia: Number.isFinite(ag) && ag > 0 ? ag : pub,
-      afectacion: '10',
-      activo: true,
-    };
-    setCarta((prev) => [nuevo, ...prev]);
-    setPCodigo('');
-    setPNombre('');
-    setPPub('');
-    setPAg('');
-    onNotify(`Producto "${nuevo.nombre}" añadido a la carta.`, 'success');
-  };
-
-  // Estadísticas de Cierre de Función & Arqueo
-  const kpisCierre = useMemo(() => {
-    let totalRecaudado = 0;
-    let totalGravada = 0;
-    let totalIgv = 0;
-    let totalRecargo = 0;
-    let totalPax = 0;
-    let facturas = 0;
-    let boletas = 0;
-    const porMedio = new Map<MedioPagoPena, { count: number; total: number }>();
-
-    for (const tk of tickets) {
-      totalRecaudado = roundSunat(totalRecaudado + tk.importeTotal, 2);
-      totalGravada = roundSunat(totalGravada + tk.opGravada, 2);
-      totalIgv = roundSunat(totalIgv + tk.igv, 2);
-      totalRecargo = roundSunat(totalRecargo + tk.recargoMonto, 2);
-      totalPax += tk.pax || 0;
-      if (tk.tipoComprobante === '01') facturas++;
-      else boletas++;
-
-      const cur = porMedio.get(tk.medioPago) || { count: 0, total: 0 };
-      cur.count += 1;
-      cur.total = roundSunat(cur.total + tk.importeTotal, 2);
-      porMedio.set(tk.medioPago, cur);
-    }
-
-    const ticketPromedioPax = totalPax > 0 ? roundSunat(totalRecaudado / totalPax, 2) : 0;
-    return {
-      totalRecaudado,
-      totalGravada,
-      totalIgv,
-      totalRecargo,
-      totalPax,
-      facturas,
-      boletas,
-      ticketPromedioPax,
-      porMedio,
-    };
-  }, [tickets]);
+  const resultsCurrentEnv = emisionResults.filter((r) => r.environment === environment);
 
   return (
-    <div className="space-y-5">
-      {/* Cabecera Exclusiva SEE Peña Show */}
-      <div className="fs-card p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-2xl fs-pill-peach flex items-center justify-center shrink-0">
-            <Music className="w-5 h-5" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base sm:text-lg font-extrabold text-[var(--text-primary)]">
-                {penaCfg.nombreEstablecimiento}
-              </h2>
-              <span className="text-[10px] font-extrabold px-2.5 py-0.5 rounded-full fs-pill-sage">
-                SEE · IGV {penaCfg.tasaIgvPena}%{' '}
-                {penaCfg.recargoConsumoPct > 0 ? `+ RC ${penaCfg.recargoConsumoPct}%` : ''}
+    <div className="space-y-6">
+      {/* Inputs ocultos */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept=".xlsx,.xls,.csv,.pdf,.xml,.txt,.p12,.pfx"
+        onChange={(e) => {
+          const list = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          processUploadedSourceFiles(list);
+        }}
+        className="hidden"
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        onChange={(e) => {
+          const list = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          processUploadedSourceFiles(list);
+        }}
+        className="hidden"
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+      />
+      <input
+        ref={p12InputRef}
+        type="file"
+        accept=".p12,.pfx"
+        onChange={handleSelectP12File}
+        className="hidden"
+      />
+
+      {/* BARRA SUPERIOR DE FLUJO SEE DEL CONTRIBUYENTE (SIN MESAS / 100% FACTURACIÓN) */}
+      <div className="fs-card p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase ${
+                environment === 'BETA' ? 'fs-pill-sky' : 'fs-pill-rose'
+              }`}
+            >
+              {environment === 'BETA'
+                ? '🧪 MODO PRUEBAS BETA SUNAT (Cero Efecto Real)'
+                : '🏛️ MODO PRODUCCIÓN REAL SUNAT'}
+            </span>
+            {certMeta ? (
+              <span className="px-2.5 py-0.5 rounded-full fs-pill-sage text-[11px] font-bold flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Certificado Activo: {certMeta.subjectCN.slice(0, 32)}
               </span>
-            </div>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5">{penaCfg.subtituloShow}</p>
+            ) : (
+              <span className="px-2.5 py-0.5 rounded-full fs-pill-peach text-[11px] font-bold">
+                Certificado .p12 pendiente de desbloquear
+              </span>
+            )}
           </div>
+          <h2 className="text-base sm:text-lg font-extrabold text-[var(--text-primary)] mt-1.5">
+            SEE Directo SUNAT: Adaptador de Plantilla, Firma Digital .p12 y Cola Secuencial sendBill
+          </h2>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="hidden xl:flex items-center gap-3 px-3.5 py-1.5 rounded-xl fs-inset text-xs">
-            <span>
-              Mesas activas: <strong style={{ color: 'var(--accent-text)' }}>{statsSalon.ocupadas}</strong>
-            </span>
-            <span className="text-[var(--border-strong)]">|</span>
-            <span>
-              Pax en salón: <strong>{statsSalon.paxEnSalon}</strong>
-            </span>
-            <span className="text-[var(--border-strong)]">|</span>
-            <span>
-              En consumo:{' '}
-              <strong className="font-mono-num" style={{ color: 'var(--sage-text)' }}>
-                S/ {formatFixed(statsSalon.consumoEnCurso)}
-              </strong>
-            </span>
-          </div>
-
-          {statsSalon.ocupadas === 0 && (
-            <button
-              type="button"
-              onClick={handleCargarDemoNocheShow}
-              className="cursor-pointer px-3 py-2 rounded-xl fs-pill-peach text-xs font-bold flex items-center gap-1.5"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              Simular Noche de Show
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowConfigModal((s) => !s)}
-            className="fs-btn-soft px-3 py-2 text-xs flex items-center gap-1.5"
-          >
-            <Settings2 className="w-3.5 h-3.5" />
-            Parámetros SEE
-          </button>
-        </div>
-      </div>
-
-      {/* Configuración Rápida Desplegable del SEE Peña Show */}
-      {showConfigModal && (
-        <div className="fs-card p-5 space-y-4 border-2" style={{ borderColor: 'var(--accent-border)' }}>
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-[var(--text-primary)]">
-              Configuración Tributaria y Operativa del SEE Peña Show
-            </h3>
-            <button
-              type="button"
-              onClick={() => setShowConfigModal(false)}
-              className="fs-btn-primary px-3 py-1 text-xs"
-            >
-              Listo
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
-            <div className="lg:col-span-2">
-              <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                Nombre del Establecimiento
-              </label>
-              <input
-                type="text"
-                value={penaCfg.nombreEstablecimiento}
-                onChange={(e) => setPenaCfg({ ...penaCfg, nombreEstablecimiento: e.target.value })}
-                className="fs-input w-full px-3 py-2"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                Régimen IGV Peña
-              </label>
-              <select
-                value={penaCfg.tasaIgvPena}
-                onChange={(e) => setPenaCfg({ ...penaCfg, tasaIgvPena: parseFloat(e.target.value) })}
-                className="fs-input w-full px-2.5 py-2 font-bold"
-              >
-                <option value={10.5}>10.5% · MYPE Ley 31556 (2026)</option>
-                <option value={18}>18% · Régimen General</option>
-                <option value={10}>10% · MYPE Anterior</option>
-                <option value={0}>0% · Exonerado</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                Recargo Consumo (%)
-              </label>
-              <input
-                type="number"
-                min="0"
-                max="13"
-                step="1"
-                value={penaCfg.recargoConsumoPct}
-                onChange={(e) =>
-                  setPenaCfg({ ...penaCfg, recargoConsumoPct: Math.max(0, parseFloat(e.target.value) || 0) })
-                }
-                className="fs-input w-full px-2.5 py-2 font-mono-num"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                Serie Factura / Próx.
-              </label>
-              <div className="flex gap-1">
-                <input
-                  type="text"
-                  value={penaCfg.serieFacturaSee}
-                  onChange={(e) => setPenaCfg({ ...penaCfg, serieFacturaSee: e.target.value.toUpperCase() })}
-                  className="fs-input w-16 px-2 py-2 font-mono-num"
-                />
-                <input
-                  type="number"
-                  min="1"
-                  value={penaCfg.correlativoFacturaSee}
-                  onChange={(e) =>
-                    setPenaCfg({ ...penaCfg, correlativoFacturaSee: Math.max(1, parseInt(e.target.value, 10) || 1) })
-                  }
-                  className="fs-input w-full px-2 py-2 font-mono-num"
-                />
-              </div>
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                Serie Boleta / Próx.
-              </label>
-              <div className="flex gap-1">
-                <input
-                  type="text"
-                  value={penaCfg.serieBoletaSee}
-                  onChange={(e) => setPenaCfg({ ...penaCfg, serieBoletaSee: e.target.value.toUpperCase() })}
-                  className="fs-input w-16 px-2 py-2 font-mono-num"
-                />
-                <input
-                  type="number"
-                  min="1"
-                  value={penaCfg.correlativoBoletaSee}
-                  onChange={(e) =>
-                    setPenaCfg({ ...penaCfg, correlativoBoletaSee: Math.max(1, parseInt(e.target.value, 10) || 1) })
-                  }
-                  className="fs-input w-full px-2 py-2 font-mono-num"
-                />
-              </div>
-            </div>
-            <div className="lg:col-span-6">
-              <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                Glosa estándar cuando el cliente solicita comprobante "Por Consumo":
-              </label>
-              <input
-                type="text"
-                value={penaCfg.glosaPorConsumo}
-                onChange={(e) => setPenaCfg({ ...penaCfg, glosaPorConsumo: e.target.value })}
-                className="fs-input w-full px-3 py-2"
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Sub-navegación de los 6 Módulos del SEE Peña Show */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-soft)]">
-        {(
-          [
-            { id: 'AUTOMATIZADOR', label: '⚡ 1. Emisión Masiva Cenas (Auto-Piloto)', icon: <Zap className="w-3.5 h-3.5" /> },
-            { id: 'SALON', label: '2. Salón & Comandas POS', icon: <UtensilsCrossed className="w-3.5 h-3.5" />, badge: statsSalon.ocupadas },
-            { id: 'RESERVAS', label: '3. Agencias & Vouchers', icon: <CalendarClock className="w-3.5 h-3.5" />, badge: reservas.filter((r) => r.estado === 'CONFIRMADA').length },
-            { id: 'CARTA', label: '4. Carta & Tarifas', icon: <Music className="w-3.5 h-3.5" /> },
-            { id: 'TICKETS', label: '5. Tickets 80mm & SEE', icon: <Receipt className="w-3.5 h-3.5" />, badge: tickets.length },
-            { id: 'CIERRE', label: '6. Cierre & Caja', icon: <Wallet className="w-3.5 h-3.5" /> },
-          ] as Array<{ id: PenaSubTab; label: string; icon: React.ReactNode; badge?: number }>
-        ).map((t) => {
-          const active = subTab === t.id;
-          return (
+        <div className="flex flex-wrap gap-2">
+          {[
+            {
+              id: 'PLANTILLA_ADAPTADOR' as const,
+              label: `1. Adaptar Excel/PDF (${registros.length})`,
+              icon: <Wand2 className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'MOTOR_SENDBILL' as const,
+              label: `2. Firma .p12 & Envío (${comprobantesCola.length})`,
+              icon: <KeyRound className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'ANULACION_BAJA' as const,
+              label: `3. Notas Crédito & Bajas RA`,
+              icon: <ShieldAlert className="w-3.5 h-3.5" />,
+            },
+          ].map((t) => (
             <button
               key={t.id}
               type="button"
-              onClick={() => setSubTab(t.id)}
+              onClick={() => setActiveTab(t.id)}
               className={`cursor-pointer px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
-                active ? 'fs-pill-accent shadow-xs' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                activeTab === t.id ? 'fs-pill-accent shadow-xs' : 'fs-btn-soft'
               }`}
             >
               {t.icon}
               <span>{t.label}</span>
-              {typeof t.badge === 'number' && t.badge > 0 && (
-                <span className="text-[10px] px-1.5 py-0.2 rounded-full fs-pill-peach font-mono-num">
-                  {t.badge}
-                </span>
-              )}
             </button>
-          );
-        })}
+          ))}
+        </div>
       </div>
 
-      {/* =================================================================== */}
-      {/* MÓDULO 0: AUTOMATIZADOR MASIVO DE CENAS (AUTO-PILOTO SUNAT SOL/API) */}
-      {/* =================================================================== */}
-      {subTab === 'AUTOMATIZADOR' && (
-        <AutomatizadorMasivoPena
-          emisorGeneral={emisorGeneral}
-          onEmitBatchToBandeja={(nuevos) => {
-            onRegisterComprobantes(nuevos);
-          }}
-          onNotify={onNotify}
-        />
-      )}
-
-      {/* =================================================================== */}
-      {/* MÓDULO 1: SALÓN, ZONAS, COMANDA EN VIVO Y EMISOR SEE                */}
-      {/* =================================================================== */}
-      {subTab === 'SALON' && mesaActiva && (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* Izquierda: Mapa de Mesas + Catálogo Rápido POS */}
-          <div className="xl:col-span-7 space-y-5">
-            {/* Mapa de Zonas y Mesas */}
-            <div className="fs-card p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setZonaFiltro('TODAS')}
-                    className={`cursor-pointer px-2.5 py-1 rounded-lg text-xs font-bold ${
-                      zonaFiltro === 'TODAS' ? 'fs-pill-accent' : 'fs-btn-soft'
-                    }`}
-                  >
-                    Todas ({mesas.length})
-                  </button>
-                  {(Object.keys(ZONAS_SALON_META) as ZonaSalon[]).map((z) => (
-                    <button
-                      key={z}
-                      type="button"
-                      onClick={() => setZonaFiltro(z)}
-                      className={`cursor-pointer px-2.5 py-1 rounded-lg text-xs font-bold ${
-                        zonaFiltro === z ? 'fs-pill-accent' : 'fs-btn-soft'
-                      }`}
-                    >
-                      {ZONAS_SALON_META[z].short}
-                    </button>
-                  ))}
+      {/* ======================================================================== */}
+      {/* PASO 1: AUDITOR, CORRECTOR Y ADAPTADOR DE EXCEL/PDF A PLANTILLA OFICIAL   */}
+      {/* ======================================================================== */}
+      {activeTab === 'PLANTILLA_ADAPTADOR' && (
+        <div className="space-y-5">
+          {/* Dropzone Universal + Parámetros de Plantilla Oficial */}
+          <div
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={async (e) => {
+              e.preventDefault();
+              const extracted = await extractFilesFromDataTransfer(e.dataTransfer);
+              await processUploadedSourceFiles(extracted.map((x) => x.file));
+            }}
+            className="fs-card p-5 space-y-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1 max-w-2xl">
+                <div className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5" style={{ color: 'var(--accent-text)' }}>
+                  <Wand2 className="w-3.5 h-3.5" />
+                  Paso 1 · Sube cualquier Excel o PDF (incluso desordenado) y conviértelo en Plantilla Perfecta
                 </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {mesasFiltradas.map((m) => {
-                  const isSel = m.id === mesaActiva.id;
-                  const calcM = calcularTotalesLineasPena(
-                    m.lineas,
-                    penaCfg.tasaIgvPena,
-                    penaCfg.recargoConsumoPct,
-                    m.descuentoMonto
-                  );
-                  const statePill =
-                    m.estado === 'OCUPADA'
-                      ? 'fs-pill-accent'
-                      : m.estado === 'PRECUENTA'
-                        ? 'fs-pill-peach'
-                        : m.estado === 'RESERVADA'
-                          ? 'fs-pill-sky'
-                          : 'fs-pill-sage';
-
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setSelectedMesaId(m.id)}
-                      className={`cursor-pointer p-3 rounded-xl border text-left transition ${
-                        isSel
-                          ? 'border-2 border-[var(--accent-bg)] bg-[var(--bg-card)] shadow-sm'
-                          : 'border-[var(--border-soft)] bg-[var(--bg-inset)] hover:border-[var(--border-strong)]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="font-mono-num font-extrabold text-xs text-[var(--text-primary)]">
-                          {m.codigo}
-                        </span>
-                        <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-full ${statePill}`}>
-                          {m.estado}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-[var(--text-secondary)] truncate mt-1">
-                        {m.nombre}
-                      </div>
-                      <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-[var(--border-soft)] text-[11px] font-mono-num">
-                        <span className="text-[var(--text-muted)]">
-                          {m.paxAdultos > 0 ? `${m.paxAdultos} pax` : `Cap ${m.capacidad}`}
-                        </span>
-                        <strong style={{ color: calcM.importeTotal > 0 ? 'var(--sage-text)' : 'var(--text-muted)' }}>
-                          S/ {formatFixed(calcM.importeTotal)}
-                        </strong>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* POS Táctil de Carta Peña Show */}
-            <div className="fs-card p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-secondary)]">
-                  Agregar a {mesaActiva.codigo} ({mesaActiva.usarTarifaAgencia ? 'Tarifa Agencia Activa' : 'Precio Público'})
-                </div>
-                <div className="relative w-52">
-                  <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={busquedaCarta}
-                    onChange={(e) => setBusquedaCarta(e.target.value)}
-                    placeholder="Buscar plato, bebida..."
-                    className="fs-input w-full pl-8 pr-2.5 py-1.5 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {(Object.keys(CATEGORIAS_META) as CategoriaCartaPena[]).map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => {
-                      setCatActiva(cat);
-                      setBusquedaCarta('');
-                    }}
-                    className={`cursor-pointer px-3 py-1.5 rounded-xl text-xs font-bold transition ${
-                      catActiva === cat && !busquedaCarta ? 'fs-pill-accent' : 'fs-btn-soft'
-                    }`}
-                  >
-                    {CATEGORIAS_META[cat]}
-                  </button>
-                ))}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 max-h-72 overflow-y-auto pt-1">
-                {productosFiltrados.map((prod) => {
-                  const precioMostrar = mesaActiva.usarTarifaAgencia ? prod.precioAgencia : prod.precioPublico;
-                  return (
-                    <button
-                      key={prod.id}
-                      type="button"
-                      onClick={() => handleAgregarProductoAMesa(prod)}
-                      className="cursor-pointer p-3 rounded-xl fs-inset hover:bg-[var(--bg-hover)] text-left flex flex-col justify-between gap-2 transition"
-                    >
-                      <div>
-                        <div className="text-[10px] font-mono-num text-[var(--text-muted)]">{prod.codigo}</div>
-                        <div className="text-xs font-bold text-[var(--text-primary)] leading-snug mt-0.5">
-                          {prod.nombre}
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between w-full pt-1">
-                        <span className="text-xs font-extrabold font-mono-num" style={{ color: 'var(--sage-text)' }}>
-                          S/ {formatFixed(precioMostrar)}
-                        </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded-lg fs-pill-accent font-bold">
-                          + Agregar
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* Derecha: Comanda en Vivo de la Mesa Seleccionada */}
-          <div className="xl:col-span-5 fs-card p-5 space-y-4">
-            <div className="flex items-start justify-between gap-2 pb-3 border-b border-[var(--border-soft)]">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-base font-extrabold text-[var(--text-primary)]">
-                    {mesaActiva.codigo} · {mesaActiva.nombre}
-                  </span>
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full fs-pill-sky">
-                    {ZONAS_SALON_META[mesaActiva.zona].label}
-                  </span>
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  Capacidad {mesaActiva.capacidad} personas
-                </div>
-              </div>
-
-              {mesaActiva.lineas.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateMesa(mesaActiva.id, (m) => ({
-                      ...m,
-                      estado: m.estado === 'PRECUENTA' ? 'OCUPADA' : 'PRECUENTA',
-                    }))
-                  }
-                  className="cursor-pointer px-2.5 py-1 rounded-lg fs-pill-peach text-[11px] font-bold"
-                >
-                  {mesaActiva.estado === 'PRECUENTA' ? 'Reabrir Cuenta' : 'Marcar Pre-Cuenta'}
-                </button>
-              )}
-            </div>
-
-            {/* Metadatos de Mesa: Pax, Nota Física, Agencia y Tarifa */}
-            <div className="grid grid-cols-3 gap-2 text-xs">
-              <div>
-                <label className="block text-[10px] font-semibold text-[var(--text-muted)] mb-1">Pax Mesa</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={mesaActiva.paxAdultos}
-                  onChange={(e) =>
-                    updateMesa(mesaActiva.id, (m) => ({ ...m, paxAdultos: Math.max(0, parseInt(e.target.value, 10) || 0) }))
-                  }
-                  className="fs-input w-full px-2.5 py-1.5 font-mono-num text-center"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-semibold text-[var(--text-muted)] mb-1">N° Comanda Papel</label>
-                <input
-                  type="text"
-                  value={mesaActiva.notaTalonario}
-                  onChange={(e) => updateMesa(mesaActiva.id, (m) => ({ ...m, notaTalonario: e.target.value }))}
-                  placeholder="Ej. C-105"
-                  className="fs-input w-full px-2.5 py-1.5 font-mono-num"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-semibold text-[var(--text-muted)] mb-1">Anfitrión / Mozo</label>
-                <input
-                  type="text"
-                  value={mesaActiva.mozo}
-                  onChange={(e) => updateMesa(mesaActiva.id, (m) => ({ ...m, mozo: e.target.value }))}
-                  className="fs-input w-full px-2.5 py-1.5"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center text-xs">
-              <div className="sm:col-span-7">
-                <select
-                  value={mesaActiva.agenciaId || ''}
-                  onChange={(e) => {
-                    const agId = e.target.value || undefined;
-                    updateMesa(mesaActiva.id, (m) => ({
-                      ...m,
-                      agenciaId: agId,
-                      usarTarifaAgencia: Boolean(agId),
-                    }));
-                  }}
-                  className="fs-input w-full px-2.5 py-1.5 text-xs"
-                >
-                  <option value="">Cliente Directo (Sin Agencia)</option>
-                  {agencias.map((ag) => (
-                    <option key={ag.id} value={ag.id}>
-                      Agencia: {ag.nombreComercial} (S/ {ag.tarifaCenaShowPax}/pax)
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <label className="sm:col-span-5 flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={mesaActiva.usarTarifaAgencia}
-                  onChange={(e) =>
-                    updateMesa(mesaActiva.id, (m) => ({ ...m, usarTarifaAgencia: e.target.checked }))
-                  }
-                  className="accent-[var(--accent-bg)]"
-                />
-                Aplicar tarifa agencia
-              </label>
-            </div>
-
-            {/* Líneas de Consumo de la Mesa */}
-            <div className="space-y-2 max-h-72 overflow-y-auto">
-              {mesaActiva.lineas.length === 0 ? (
-                <div className="fs-inset p-6 text-center text-xs text-[var(--text-muted)]">
-                  Mesa libre. Selecciona paquetes, entradas, platos o bebidas a la izquierda para abrir la comanda.
-                </div>
-              ) : (
-                mesaActiva.lineas.map((lin) => (
-                  <div key={lin.id} className="fs-inset p-2.5 space-y-1.5 text-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="font-bold text-[var(--text-primary)] leading-snug">{lin.nombre}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateMesa(mesaActiva.id, (m) => {
-                            const rem = m.lineas.filter((x) => x.id !== lin.id);
-                            return { ...m, lineas: rem, estado: rem.length ? m.estado : 'LIBRE' };
-                          })
-                        }
-                        className="cursor-pointer p-1 rounded hover:bg-[var(--rose-soft)] shrink-0"
-                        style={{ color: 'var(--rose-text)' }}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="number"
-                          min="1"
-                          value={lin.cantidad}
-                          onChange={(e) =>
-                            updateMesa(mesaActiva.id, (m) => ({
-                              ...m,
-                              lineas: m.lineas.map((x) =>
-                                x.id === lin.id ? { ...x, cantidad: Math.max(1, parseInt(e.target.value, 10) || 1) } : x
-                              ),
-                            }))
-                          }
-                          className="fs-input w-14 px-2 py-0.5 text-xs font-mono-num text-center"
-                        />
-                        <span className="text-[var(--text-muted)]">× S/</span>
-                        <input
-                          type="number"
-                          step="0.5"
-                          min="0"
-                          value={lin.precioUnitario}
-                          onChange={(e) =>
-                            updateMesa(mesaActiva.id, (m) => ({
-                              ...m,
-                              lineas: m.lineas.map((x) =>
-                                x.id === lin.id ? { ...x, precioUnitario: Math.max(0, parseFloat(e.target.value) || 0) } : x
-                              ),
-                            }))
-                          }
-                          className="fs-input w-20 px-2 py-0.5 text-xs font-mono-num text-right"
-                        />
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        {mesaActiva.agenciaId && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateMesa(mesaActiva.id, (m) => ({
-                                ...m,
-                                lineas: m.lineas.map((x) =>
-                                  x.id === lin.id
-                                    ? { ...x, pagador: x.pagador === 'AGENCIA' ? 'DIRECTO' : 'AGENCIA' }
-                                    : x
-                                ),
-                              }))
-                            }
-                            className={`cursor-pointer text-[10px] px-2 py-0.5 rounded font-bold ${
-                              lin.pagador === 'AGENCIA' ? 'fs-pill-sky' : 'fs-pill-peach'
-                            }`}
-                            title="Alternar quién paga este ítem al liquidar"
-                          >
-                            {lin.pagador === 'AGENCIA' ? 'Voucher Agencia' : 'Extra Directo'}
-                          </button>
-                        )}
-                        <strong className="font-mono-num" style={{ color: 'var(--sage-text)' }}>
-                          S/ {formatFixed(lin.cantidad * lin.precioUnitario)}
-                        </strong>
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* Desglose Tributario de la Mesa + Botón Liquidar / Emitir SEE */}
-            {calculoMesa && mesaActiva.lineas.length > 0 && (
-              <div className="pt-3 border-t border-[var(--border-soft)] space-y-3">
-                <div className="fs-inset p-3.5 space-y-1.5 text-xs">
-                  <div className="flex justify-between text-[var(--text-secondary)]">
-                    <span>Op. Gravada (Sin IGV):</span>
-                    <span className="font-mono-num font-bold">S/ {formatFixed(calculoMesa.opGravada)}</span>
-                  </div>
-                  <div className="flex justify-between text-[var(--text-secondary)]">
-                    <span>IGV ({penaCfg.tasaIgvPena}%):</span>
-                    <span className="font-mono-num font-bold" style={{ color: 'var(--sky-text)' }}>
-                      S/ {formatFixed(calculoMesa.igvTotal)}
-                    </span>
-                  </div>
-                  {calculoMesa.recargoConsumoMonto > 0 && (
-                    <div className="flex justify-between text-[var(--text-secondary)]">
-                      <span>Recargo Consumo ({penaCfg.recargoConsumoPct}%):</span>
-                      <span className="font-mono-num font-bold" style={{ color: 'var(--peach-text)' }}>
-                        S/ {formatFixed(calculoMesa.recargoConsumoMonto)}
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-[11px] text-[var(--text-muted)]">Descuento mesa (S/):</span>
-                    <input
-                      type="number"
-                      min="0"
-                      step="1"
-                      value={mesaActiva.descuentoMonto || ''}
-                      onChange={(e) =>
-                        updateMesa(mesaActiva.id, (m) => ({
-                          ...m,
-                          descuentoMonto: Math.max(0, parseFloat(e.target.value) || 0),
-                        }))
-                      }
-                      placeholder="0.00"
-                      className="fs-input w-24 px-2 py-0.5 text-xs font-mono-num text-right"
-                    />
-                  </div>
-                  <div className="pt-2 border-t border-[var(--border-soft)] flex justify-between items-baseline">
-                    <span className="font-extrabold text-[var(--text-primary)]">TOTAL CUENTA:</span>
-                    <span className="text-xl font-extrabold font-mono-num" style={{ color: 'var(--sage-text)' }}>
-                      S/ {formatFixed(calculoMesa.importeTotal)}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (confirm(`¿Limpiar y liberar ${mesaActiva.codigo} sin emitir comprobante?`)) {
-                        updateMesa(mesaActiva.id, (m) => ({
-                          ...m,
-                          estado: 'LIBRE',
-                          paxAdultos: 0,
-                          lineas: [],
-                          descuentoMonto: 0,
-                          agenciaId: undefined,
-                        }));
-                      }
-                    }}
-                    className="cursor-pointer py-2.5 px-3 rounded-xl fs-pill-rose text-xs font-bold flex items-center justify-center gap-1"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Liberar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleAbrirModalCobro}
-                    className="col-span-2 fs-btn-sage py-3 px-4 text-xs sm:text-sm flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    <CreditCard className="w-4 h-4" />
-                    Cobrar y Emitir SEE →
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* =================================================================== */}
-      {/* MODAL DE LIQUIDACIÓN INTELIGENTE Y EMISIÓN SEE                      */}
-      {/* =================================================================== */}
-      {showCheckoutModal && mesaActiva && calculoMesa && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="fs-card w-full max-w-2xl p-6 space-y-5 my-8 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[var(--border-soft)]">
-              <div>
-                <h3 className="text-base font-extrabold text-[var(--text-primary)]">
-                  Emisión Electrónica SEE · {mesaActiva.codigo} (Total {formatMoney(calculoMesa.importeTotal)})
-                </h3>
-                <p className="text-xs text-[var(--text-muted)]">
-                  IGV {penaCfg.tasaIgvPena}% exacto al céntimo · Sincronización directa con Bandeja SUNAT y Ticket 80mm
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Lee todas las hojas y páginas sin recortes, clasifica <strong>Pasajeros (S/ {formatFixed(cfg.tarifaPasajero)})</strong> vs <strong>Guías/Conductores G/C (S/ {formatFixed(cfg.tarifaGuia)})</strong>, adapta las descripciones exactamente como tu factura modelo <code>N CENA(S) [G/C | CONDUCTOR] NOMBRES(SERVICIO FECHA)</code> y genera el <strong>Excel y PDF corregidos</strong>.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowCheckoutModal(false)}
-                className="fs-btn-soft px-3 py-1.5 text-xs"
-              >
-                Cerrar
-              </button>
-            </div>
 
-            {/* Selector de Modalidad de Liquidación */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => setModoLiquidacion('UNICA')}
-                className={`cursor-pointer p-3 rounded-xl border text-left text-xs ${
-                  modoLiquidacion === 'UNICA' ? 'fs-pill-accent' : 'fs-inset text-[var(--text-secondary)]'
-                }`}
-              >
-                <div className="font-bold">1. Cuenta Única</div>
-                <div className="text-[11px] opacity-80">1 Factura o 1 Boleta por todo</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setModoLiquidacion('PARTES_IGUALES')}
-                className={`cursor-pointer p-3 rounded-xl border text-left text-xs ${
-                  modoLiquidacion === 'PARTES_IGUALES' ? 'fs-pill-accent' : 'fs-inset text-[var(--text-secondary)]'
-                }`}
-              >
-                <div className="font-bold flex items-center gap-1">
-                  <Split className="w-3.5 h-3.5" /> 2. Dividir entre N
-                </div>
-                <div className="text-[11px] opacity-80">Varias boletas iguales exactas</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setModoLiquidacion('AGENCIA_Y_EXTRAS')}
-                className={`cursor-pointer p-3 rounded-xl border text-left text-xs ${
-                  modoLiquidacion === 'AGENCIA_Y_EXTRAS' ? 'fs-pill-accent' : 'fs-inset text-[var(--text-secondary)]'
-                }`}
-              >
-                <div className="font-bold">3. Agencia + Extras</div>
-                <div className="text-[11px] opacity-80">Factura Voucher + Boleta Extras</div>
-              </button>
-            </div>
-
-            {modoLiquidacion === 'PARTES_IGUALES' && (
-              <div className="p-3.5 rounded-xl fs-pill-sky flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="font-bold">Dividir en:</span>
-                  <input
-                    type="number"
-                    min="2"
-                    max="20"
-                    value={partesSplit}
-                    onChange={(e) => setPartesSplit(Math.max(2, Math.min(20, parseInt(e.target.value, 10) || 2)))}
-                    className="fs-input w-16 px-2 py-1 font-mono-num text-center font-bold"
-                  />
-                  <span>boletas individuales</span>
-                </div>
-                <div className="font-mono-num font-bold">
-                  Cuotas: {splitAmountExactCentavos(calculoMesa.importeTotal, partesSplit).map((c) => `S/ ${formatFixed(c)}`).join(' + ')}
-                </div>
-              </div>
-            )}
-
-            {modoLiquidacion === 'AGENCIA_Y_EXTRAS' && (
-              <div className="p-3.5 rounded-xl fs-pill-peach text-xs space-y-1">
-                <div className="font-bold">Liquidación Dual Automática:</div>
-                <div>
-                  • <strong>Factura Electrónica ({penaCfg.serieFacturaSee})</strong> a la Agencia asignada por los ítems marcados <em>Voucher Agencia</em>.
-                </div>
-                <div>
-                  • <strong>Boleta de Venta ({penaCfg.serieBoletaSee})</strong> al cliente abajo indicado por las bebidas/consumos <em>Extra Directo</em>.
-                </div>
-              </div>
-            )}
-
-            {/* Datos del Receptor */}
-            <div className="space-y-3 text-xs">
-              {modoLiquidacion === 'UNICA' && (
-                <div className="grid grid-cols-2 gap-2">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="cursor-pointer fs-btn-primary px-4 py-2.5 text-xs font-bold flex items-center gap-1.5 shadow-xs"
+                >
+                  <Upload className="w-4 h-4" />
+                  Subir Excel / PDF a Auditar y Adaptar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => folderInputRef.current?.click()}
+                  className="cursor-pointer fs-btn-soft px-3.5 py-2.5 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <FolderUp className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
+                  Subir Carpeta
+                </button>
+                <button
+                  type="button"
+                  onClick={() => descargarPlantillaModeloVaciaExcel(cfg)}
+                  className="cursor-pointer fs-btn-soft px-3 py-2.5 text-xs font-bold flex items-center gap-1.5"
+                  title="Descargar plantilla Excel vacía limpia"
+                >
+                  <FileSpreadsheet className="w-4 h-4" style={{ color: 'var(--sage-text)' }} />
+                  Plantilla Vacía
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPasteOpen((o) => !o)}
+                  className="cursor-pointer fs-btn-soft px-3 py-2.5 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  Pegar Texto/Celdas
+                </button>
+                {registros.length === 0 ? (
                   <button
                     type="button"
                     onClick={() => {
-                      setTipoComp('03');
-                      if (tipoDoc === '6') {
-                        setTipoDoc('0');
-                        setNumDoc('-');
-                        setNombreCli('CLIENTES VARIOS');
+                      setRegistros(createSampleLoteQuenas(cfg));
+                      setArchivosLeidos(['Ejemplo_Demostrativo']);
+                      onNotify('Lote de prueba cargado (incluye Pasajeros, Guías G/C, Conductor y alerta 1900).', 'info');
+                    }}
+                    className="cursor-pointer px-3 py-2.5 rounded-xl fs-pill-peach text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Cargar Ejemplo
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRegistros([]);
+                      setArchivosLeidos([]);
+                    }}
+                    className="cursor-pointer px-3 py-2.5 rounded-xl fs-pill-rose text-xs font-bold flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Vaciar
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {pasteOpen && (
+              <div className="fs-inset p-4 space-y-2.5">
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  Pega aquí celdas de Excel o líneas desordenadas de cualquier documento:
+                </div>
+                <textarea
+                  rows={5}
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                  placeholder={`000605\t03/11/2026\tGuía\t4\tVICTOR RIVERO, HENRRY VALENCIA, ROY JORDAN, FELIPE CARCAMO\n000606\t03/11/2026\tPasajero\t2\tANGELA ZIMMER, DENNIFER HILTER`}
+                  className="fs-input w-full p-3 text-xs font-mono-num"
+                />
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setPasteOpen(false)} className="fs-btn-soft px-3 py-1.5 text-xs">
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rows = parsearTextoRelacionCenas(pasteText, cfg);
+                      if (!rows.length) {
+                        onNotify('No se detectaron registros en el texto pegado.', 'error');
+                        return;
                       }
+                      setRegistros((prev) => [...prev, ...rows].map((r, i) => ({ ...r, indice: i + 1 })));
+                      setPasteText('');
+                      setPasteOpen(false);
+                      onNotify(`${rows.length} registros auditados y añadidos.`, 'success');
                     }}
-                    className={`cursor-pointer py-2.5 px-3 rounded-xl font-bold border ${
-                      tipoComp === '03' ? 'fs-pill-sage' : 'fs-btn-soft'
+                    className="fs-btn-sage px-4 py-1.5 text-xs font-bold"
+                  >
+                    Auditar y Adaptar Texto
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Parámetros Exactos de la Factura Modelo */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-3 border-t border-[var(--border-soft)] text-xs">
+              <div className="lg:col-span-2">
+                <label className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                  Emisor (RUC y Nombre Comercial)
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={cfg.rucEmisor}
+                    onChange={(e) => updateCfgAndRecalc({ rucEmisor: e.target.value.trim() })}
+                    className="fs-input w-32 px-2.5 py-1.5 font-mono-num font-bold"
+                  />
+                  <input
+                    type="text"
+                    value={cfg.nombreComercialEmisor}
+                    onChange={(e) => updateCfgAndRecalc({ nombreComercialEmisor: e.target.value })}
+                    className="fs-input w-full px-2.5 py-1.5 font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="lg:col-span-2">
+                <label className="block text-[11px] font-bold mb-1" style={{ color: 'var(--sky-text)' }}>
+                  Cliente Receptor (RUC y Razón Social)
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={cfg.rucCliente}
+                    onChange={(e) => updateCfgAndRecalc({ rucCliente: e.target.value.trim() })}
+                    className="fs-input w-32 px-2.5 py-1.5 font-mono-num font-bold"
+                  />
+                  <input
+                    type="text"
+                    value={cfg.razonSocialCliente}
+                    onChange={(e) => updateCfgAndRecalc({ razonSocialCliente: e.target.value })}
+                    className="fs-input w-full px-2.5 py-1.5 font-bold"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold mb-1" style={{ color: 'var(--sage-text)' }}>
+                  Pasajero c/IGV (S/)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  value={cfg.tarifaPasajero}
+                  onChange={(e) => updateCfgAndRecalc({ tarifaPasajero: Math.max(0, parseFloat(e.target.value) || 0) })}
+                  className="fs-input w-full px-2.5 py-1.5 font-mono-num font-extrabold text-right"
+                />
+                <div className="text-[10px] font-mono-num text-[var(--text-muted)] text-right mt-0.5">
+                  V.U.: {(cfg.tarifaPasajero / (1 + cfg.tasaIgv / 100)).toFixed(cfg.decimalesValorUnitario)}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold mb-1" style={{ color: 'var(--peach-text)' }}>
+                  Guía / G/C c/IGV (S/)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  value={cfg.tarifaGuia}
+                  onChange={(e) => updateCfgAndRecalc({ tarifaGuia: Math.max(0, parseFloat(e.target.value) || 0) })}
+                  className="fs-input w-full px-2.5 py-1.5 font-mono-num font-extrabold text-right"
+                />
+                <div className="text-[10px] font-mono-num text-[var(--text-muted)] text-right mt-0.5">
+                  V.U.: {(cfg.tarifaGuia / (1 + cfg.tasaIgv / 100)).toFixed(cfg.decimalesValorUnitario)}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[10px] font-bold text-[var(--text-muted)] mb-1">
+                  Serie Factura (F001 para API/.p12)
+                </label>
+                <input
+                  type="text"
+                  value={cfg.serieFactura}
+                  onChange={(e) => updateCfgAndRecalc({ serieFactura: e.target.value.toUpperCase().trim() })}
+                  className="fs-input w-full px-2.5 py-1.5 font-mono-num font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-[var(--text-muted)] mb-1">
+                  Correlativo Inicial
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  value={cfg.correlativoInicial}
+                  onChange={(e) =>
+                    updateCfgAndRecalc({ correlativoInicial: Math.max(1, parseInt(e.target.value, 10) || 1) })
+                  }
+                  className="fs-input w-full px-2.5 py-1.5 font-mono-num font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-[var(--text-muted)] mb-1">
+                  Fecha Emisión Legal SUNAT
+                </label>
+                <input
+                  type="date"
+                  value={cfg.fechaEmisionLegalSunat || hoyPeru}
+                  onChange={(e) => updateCfgAndRecalc({ fechaEmisionLegalSunat: e.target.value })}
+                  className="fs-input w-full px-2.5 py-1.5 font-mono-num font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-[var(--text-muted)] mb-1">Tasa IGV (%)</label>
+                <select
+                  value={cfg.tasaIgv}
+                  onChange={(e) => updateCfgAndRecalc({ tasaIgv: parseFloat(e.target.value) })}
+                  className="fs-input w-full px-2.5 py-1.5 font-bold"
+                >
+                  <option value={10.5}>10.5% · MYPE Ley 31556</option>
+                  <option value={18}>18% · General</option>
+                  <option value={0}>0% · Exonerado</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-[var(--text-muted)] mb-1">Prefijo Guías</label>
+                <select
+                  value={cfg.estiloPrefijoGuia}
+                  onChange={(e) => updateCfgAndRecalc({ estiloPrefijoGuia: e.target.value as 'G/C' | 'CONDUCTOR' })}
+                  className="fs-input w-full px-2.5 py-1.5 font-bold"
+                >
+                  <option value="G/C">G/C (ej. 2 CENAS G/C...)</option>
+                  <option value="CONDUCTOR">CONDUCTOR (ej. 1 CENA CONDUCTOR...)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* RESULTADO DE AUDITORÍA + CONVERSIÓN A EXCEL Y PDF PERFECTOS */}
+          {registros.length > 0 && (
+            <>
+              <div className="fs-card p-5 space-y-4 border-2" style={{ borderColor: 'var(--sage-border)' }}>
+                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5" style={{ color: 'var(--sage-text)' }}>
+                      <FileCheck2 className="w-4 h-4" />
+                      Archivo Auditado, Corregido y Adaptado a Plantilla Oficial SUNAT
+                    </div>
+                    <div className="text-sm font-extrabold text-[var(--text-primary)]">
+                      {auditoria.totalRegistrosExtraidos} recibos · {auditoria.cenasTotales} cenas totales ({auditoria.cenasPasajeros} Pasajeros + {auditoria.cenasGuias} Guías G/C) ={' '}
+                      <span className="font-mono-num" style={{ color: 'var(--sage-text)' }}>
+                        S/ {formatFixed(auditoria.importeTotal)}
+                      </span>{' '}
+                      <span className="text-xs font-normal text-[var(--text-muted)]">
+                        (Sub Total S/ {formatFixed(auditoria.subtotalSinIgv)} + IGV {cfg.tasaIgv}% S/ {formatFixed(auditoria.igvTotal)})
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Botones de Conversión a Excel Corregido, PDF Corregido, Vista Previa Factura y Paso 2 */}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        descargarExcelPlantillaAdaptada(registros, cfg);
+                        onNotify('Excel Oficial Corregido (.xlsx de 3 hojas) descargado.', 'success');
+                      }}
+                      className="cursor-pointer px-3.5 py-2.5 rounded-xl fs-pill-sage text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <FileSpreadsheet className="w-4 h-4" />
+                      Descargar Excel Corregido (.xlsx)
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        descargarPdfRelacionCenas(registros, cfg);
+                        onNotify('PDF Oficial de Relación Corregida descargado.', 'success');
+                      }}
+                      className="cursor-pointer px-3.5 py-2.5 rounded-xl fs-btn-soft text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <FileText className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
+                      Descargar PDF Relación Corregida
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handlePreviewSampleInvoicePdf}
+                      className="cursor-pointer px-3.5 py-2.5 rounded-xl fs-btn-soft text-xs font-bold flex items-center gap-1.5"
+                      title="Ver cómo saldrá impresa la Factura Electrónica con QR e IGV 10.5%"
+                    >
+                      <Download className="w-4 h-4" />
+                      Ver Factura Modelo PDF (QR)
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('MOTOR_SENDBILL')}
+                      className="cursor-pointer fs-btn-primary px-4 py-2.5 text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <KeyRound className="w-4 h-4" />
+                      Ir a Firma .p12 y Pruebas BETA →
+                    </button>
+                  </div>
+                </div>
+
+                {/* Lista de mejoras automáticas realizadas sobre el archivo desordenado */}
+                <div className="fs-inset p-3.5 grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                  {auditoria.mejorasAplicadas.map((m, i) => (
+                    <div key={i} className="flex items-start gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--sage-text)' }} />
+                      <span>{m}</span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Corrector Masivo en 1 Clic si había fechas con año 1900 en el archivo subido */}
+                {auditoria.fechasConAlerta > 0 && (
+                  <div className="p-3.5 rounded-xl fs-pill-peach flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-2 font-bold">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>
+                        Se detectaron <strong>{auditoria.fechasConAlerta}</strong> fila(s) con año erróneo en tu archivo original (ej. <code>1900</code>). Puedes corregirlas en la tabla o reparar el año con 1 clic:
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="2020"
+                        max="2030"
+                        value={anioCorreccionAlertas}
+                        onChange={(e) => setAnioCorreccionAlertas(parseInt(e.target.value, 10) || 2026)}
+                        className="fs-input w-20 px-2 py-1 text-xs font-mono-num font-bold text-center bg-[var(--bg-card)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRegistros((prev) => corregirAnioEnAlertasLote(prev, anioCorreccionAlertas, cfg));
+                          onNotify(`Año corregido a ${anioCorreccionAlertas} en las filas observadas.`, 'success');
+                        }}
+                        className="cursor-pointer px-3 py-1.5 rounded-lg bg-[var(--bg-card)] text-[var(--text-primary)] font-bold border border-[var(--border-soft)]"
+                      >
+                        Reparar Año en Alertas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFilterTipo(filterTipo === 'ALERTAS' ? 'TODOS' : 'ALERTAS')}
+                        className="cursor-pointer px-3 py-1.5 rounded-lg bg-[var(--bg-card)] text-[var(--text-primary)] font-bold border border-[var(--border-soft)]"
+                      >
+                        {filterTipo === 'ALERTAS' ? 'Ver Todas' : 'Filtrar Alertas'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Estrategia de Emisión */}
+              <div className="fs-card p-4 space-y-3">
+                <div className="text-xs font-extrabold text-[var(--text-primary)]">
+                  Modo de Agrupación de Facturas a Generar ({comprobantesCola.length} factura(s) en cola):
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs">
+                  {(
+                    [
+                      {
+                        id: 'UNA_POR_RECIBO',
+                        title: `1 Factura por Recibo (${registros.length})`,
+                        desc: `Genera ${registros.length} facturas individuales (${cfg.serieFactura}-${String(cfg.correlativoInicial).padStart(8, '0')}...), exactas al PDF modelo enviado.`,
+                      },
+                      {
+                        id: 'UNA_FACTURA_RESUMEN_2_LINEAS',
+                        title: '1 Sola Factura Consolidada (2 líneas)',
+                        desc: `Agrupa ${auditoria.cenasPasajeros} Pasajeros + ${auditoria.cenasGuias} Guías en 1 única factura por S/ ${formatFixed(auditoria.importeTotal)}.`,
+                      },
+                      {
+                        id: 'AGRUPAR_POR_MES',
+                        title: '1 Factura Consolidada por Mes',
+                        desc: 'Agrupa todos los recibos del mismo mes de servicio en 1 factura mensual.',
+                      },
+                      {
+                        id: 'UNA_FACTURA_DETALLADA',
+                        title: 'Bloques Multi-Ítem (100 líneas)',
+                        desc: 'Agrupa hasta 100 recibos detallados dentro de una misma factura.',
+                      },
+                    ] as Array<{ id: EstrategiaEmisionLote; title: string; desc: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setEstrategia(opt.id)}
+                      className={`cursor-pointer p-3 rounded-xl border text-left transition ${
+                        estrategia === opt.id
+                          ? 'fs-pill-accent shadow-xs'
+                          : 'fs-inset text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                      }`}
+                    >
+                      <div className="font-extrabold text-xs">{opt.title}</div>
+                      <p className="text-[11px] opacity-85 mt-1">{opt.desc}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Buscador, Filtros y Tabla Editable */}
+              <div className="fs-card p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'TODOS', label: `Todos (${registros.length})` },
+                        { id: 'PASAJERO', label: `Pasajeros (${auditoria.pasajerosCount})` },
+                        { id: 'GUIA', label: `Guías G/C (${auditoria.guiasCount})` },
+                        { id: 'ALERTAS', label: `Alertas (${auditoria.fechasConAlerta})` },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          setFilterTipo(f.id);
+                          setRowPage(0);
+                        }}
+                        className={`cursor-pointer px-3 py-1.5 rounded-xl text-xs font-bold ${
+                          filterTipo === f.id ? 'fs-pill-accent' : 'fs-btn-soft'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="Buscar recibo, nombre o fecha..."
+                      value={searchRow}
+                      onChange={(e) => {
+                        setSearchRow(e.target.value);
+                        setRowPage(0);
+                      }}
+                      className="fs-input px-3 py-1.5 text-xs w-56"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddManualRow}
+                      className="cursor-pointer fs-btn-soft px-3 py-1.5 text-xs font-bold flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Añadir Fila
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto max-h-[520px] border border-[var(--border-soft)] rounded-xl">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-[var(--bg-inset)] text-[var(--text-muted)] uppercase sticky top-0 z-10">
+                      <tr>
+                        <th className="p-2.5 w-10">#</th>
+                        <th className="p-2.5 w-24">Recibo</th>
+                        <th className="p-2.5 w-28">F. Servicio</th>
+                        <th className="p-2.5 w-28">Tipo</th>
+                        <th className="p-2.5 w-16 text-center">Cant.</th>
+                        <th className="p-2.5">Nombres → Descripción Oficial SUNAT</th>
+                        <th className="p-2.5 text-right w-24">V.U. s/IGV</th>
+                        <th className="p-2.5 text-right w-24">Total</th>
+                        <th className="p-2.5 text-center w-12"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-soft)]">
+                      {pageRows.map((row) => (
+                        <tr
+                          key={row.id}
+                          className="hover:bg-[var(--bg-hover)]"
+                          style={row.alertaFecha ? { backgroundColor: 'var(--peach-soft)' } : undefined}
+                        >
+                          <td className="p-2 font-mono-num text-[var(--text-muted)]">{row.indice}</td>
+                          <td className="p-2">
+                            <input
+                              type="text"
+                              value={row.recibo}
+                              onChange={(e) => handleEditRow(row.id, { recibo: e.target.value })}
+                              className="fs-input w-20 px-2 py-1 font-mono-num font-bold text-xs"
+                            />
+                          </td>
+                          <td className="p-2">
+                            <input
+                              type="text"
+                              value={row.fechaDisplay}
+                              onChange={(e) => handleEditRow(row.id, { fechaDisplay: e.target.value })}
+                              className="fs-input w-24 px-2 py-1 font-mono-num text-xs"
+                              title={row.alertaFecha || 'Fecha del servicio'}
+                            />
+                          </td>
+                          <td className="p-2">
+                            <select
+                              value={row.tipo}
+                              onChange={(e) => handleEditRow(row.id, { tipo: e.target.value as TipoComensalLote })}
+                              className={`fs-input px-2 py-1 text-xs font-bold ${
+                                row.tipo === 'GUIA' ? 'fs-pill-peach' : ''
+                              }`}
+                            >
+                              <option value="PASAJERO">Pasajero</option>
+                              <option value="GUIA">Guía G/C</option>
+                            </select>
+                          </td>
+                          <td className="p-2 text-center">
+                            <input
+                              type="number"
+                              min="1"
+                              value={row.cantidad}
+                              onChange={(e) =>
+                                handleEditRow(row.id, { cantidad: Math.max(1, parseInt(e.target.value, 10) || 1) })
+                              }
+                              className="fs-input w-14 px-1.5 py-1 font-mono-num font-bold text-center text-xs"
+                            />
+                          </td>
+                          <td className="p-2 min-w-[290px]">
+                            <input
+                              type="text"
+                              value={row.nombresPasajeros}
+                              onChange={(e) => handleEditRow(row.id, { nombresPasajeros: e.target.value })}
+                              className="fs-input w-full px-2.5 py-1 text-xs mb-1"
+                            />
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-mono-num text-[var(--text-secondary)]">
+                              <span className="truncate" title={row.descripcionSunat}>
+                                {row.descripcionSunat}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => copyQuick(`desc_${row.id}`, row.descripcionSunat)}
+                                className="cursor-pointer px-1.5 py-0.5 rounded fs-btn-soft text-[10px] font-sans shrink-0"
+                              >
+                                {copiedKey === `desc_${row.id}` ? '✓' : 'Copiar'}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="p-2 text-right font-mono-num font-bold" style={{ color: 'var(--accent-text)' }}>
+                            {row.valorUnitarioSunat}
+                          </td>
+                          <td className="p-2 text-right font-mono-num font-extrabold" style={{ color: 'var(--sage-text)' }}>
+                            S/ {formatFixed(row.total)}
+                          </td>
+                          <td className="p-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setRegistros((prev) => prev.filter((x) => x.id !== row.id))}
+                              className="cursor-pointer p-1 rounded hover:bg-[var(--rose-soft)]"
+                              style={{ color: 'var(--rose-text)' }}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {totalPages > 1 && (
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <span className="text-[var(--text-muted)]">
+                      Mostrando {safePage * PAGE_SIZE + 1}–{Math.min((safePage + 1) * PAGE_SIZE, registrosFiltrados.length)} de{' '}
+                      <strong>{registrosFiltrados.length}</strong> registros
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safePage === 0}
+                        onClick={() => setRowPage((p) => Math.max(0, p - 1))}
+                        className="cursor-pointer px-3 py-1 rounded-lg fs-btn-soft font-bold disabled:opacity-40"
+                      >
+                        Anterior
+                      </button>
+                      <span className="font-mono-num font-bold">
+                        Pág. {safePage + 1} / {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages - 1}
+                        onClick={() => setRowPage((p) => Math.min(totalPages - 1, p + 1))}
+                        className="cursor-pointer px-3 py-1 rounded-lg fs-btn-soft font-bold disabled:opacity-40"
+                      >
+                        Siguiente
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ======================================================================== */}
+      {/* PASO 2: CERTIFICADO DIGITAL .P12, PRUEBAS BETA Y COLA SECUENCIAL SENDBILL */}
+      {/* ======================================================================== */}
+      {activeTab === 'MOTOR_SENDBILL' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Panel A: Certificado Digital .p12 y Selección BETA vs PRODUCCIÓN */}
+            <div className="fs-card p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-[var(--text-primary)] flex items-center gap-2">
+                  <KeyRound className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
+                  A. Certificado Digital Tributario (.p12) y Entorno SUNAT
+                </h3>
+                <button
+                  type="button"
+                  onClick={handleActivateDemoBetaCert}
+                  className="cursor-pointer px-2.5 py-1 rounded-lg fs-pill-sky text-[11px] font-bold"
+                >
+                  Usar Cert. Demo (Solo BETA)
+                </button>
+              </div>
+
+              <div className="fs-inset p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs">
+                    <span className="font-bold text-[var(--text-primary)]">Archivo .p12 / .pfx: </span>
+                    <span className="font-mono-num text-[var(--text-secondary)]">
+                      {p12FileName || 'Selecciona tu archivo certificado.p12'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => p12InputRef.current?.click()}
+                    className="cursor-pointer px-3 py-1.5 rounded-xl fs-btn-primary text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    Cargar certificado.p12
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="password"
+                    placeholder="Contraseña de tu certificado .p12"
+                    value={p12Password}
+                    onChange={(e) => setP12Password(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleUnlockP12()}
+                    className="flex-1 fs-input text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleUnlockP12}
+                    className="cursor-pointer px-4 py-2 rounded-xl fs-btn-sage text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    Desbloquear .p12
+                  </button>
+                </div>
+
+                {certError && (
+                  <div className="p-2.5 rounded-lg fs-pill-rose text-xs font-semibold">{certError}</div>
+                )}
+
+                {certMeta && (
+                  <div className="p-3 rounded-xl fs-pill-sage text-xs space-y-1">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4" />
+                      Certificado Listo para Firmar UBL 2.1 (RSA-SHA256)
+                    </div>
+                    <div>
+                      <strong>Titular:</strong> {certMeta.subjectCN}
+                    </div>
+                    <div className="font-mono-num text-[11px]">
+                      Emisor CA: {certMeta.issuerCN} · Vigencia: {certMeta.validFrom} al {certMeta.validTo} ({certMeta.daysRemaining} días)
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Selector de Entorno BETA vs PRODUCCIÓN */}
+              <div className="space-y-2.5 pt-1">
+                <div className="text-xs font-bold text-[var(--text-secondary)]">
+                  Selecciona el Servidor SOAP de Destino:
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setEnvironment('BETA')}
+                    className={`cursor-pointer p-3 rounded-xl border text-left transition ${
+                      environment === 'BETA' ? 'fs-pill-sky shadow-xs' : 'fs-inset text-[var(--text-secondary)]'
                     }`}
                   >
-                    Boleta de Venta ({penaCfg.serieBoletaSee})
+                    <div className="text-xs font-extrabold">🧪 1. SUNAT BETA (Pruebas)</div>
+                    <div className="text-[11px] opacity-85 mt-0.5">
+                      Usa <code>MODDATOS</code> automático. Valida XML, firma .p12 y devuelve CDR real sin valor fiscal.
+                    </div>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setEnvironment('PRODUCCION')}
+                    className={`cursor-pointer p-3 rounded-xl border text-left transition ${
+                      environment === 'PRODUCCION' ? 'fs-pill-rose shadow-xs' : 'fs-inset text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <div className="text-xs font-extrabold">🏛️ 2. SUNAT PRODUCCIÓN (Real)</div>
+                    <div className="text-[11px] opacity-85 mt-0.5">
+                      Emisión real legal con tu Usuario Secundario SOL y Vuelo Canario previo obligatorio.
+                    </div>
+                  </button>
+                </div>
+
+                <div className="text-[11px] font-mono-num text-[var(--text-muted)] truncate">
+                  Endpoint activo: {SUNAT_SOAP_ENDPOINTS[environment]}
+                </div>
+
+                {environment === 'PRODUCCION' && (
+                  <div className="fs-inset p-3.5 space-y-3 border border-[var(--rose-border)]">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <div>
+                        <label className="block text-[11px] font-bold text-[var(--text-secondary)] mb-1">
+                          Usuario SOL Secundario (sin RUC)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="Ej. APISUNAT"
+                          value={usuarioSolSecundario}
+                          onChange={(e) => setUsuarioSolSecundario(e.target.value.trim().toUpperCase())}
+                          className="w-full fs-input text-xs font-mono-num font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-[var(--text-secondary)] mb-1">
+                          Clave SOL Secundaria
+                        </label>
+                        <input
+                          type="password"
+                          placeholder="Clave de tu usuario secundario"
+                          value={claveSolSecundaria}
+                          onChange={(e) => setClaveSolSecundaria(e.target.value)}
+                          className="w-full fs-input text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex items-start gap-2 text-xs font-bold cursor-pointer select-none" style={{ color: 'var(--rose-text)' }}>
+                      <input
+                        type="checkbox"
+                        checked={prodUnlockedConfirm}
+                        onChange={(e) => setProdUnlockedConfirm(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        Confirmo que ya verifiqué mis pruebas en BETA y deseo transmitir comprobantes REALES a SUNAT Producción.
+                      </span>
+                    </label>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Panel B: Las 4 Reglas Obligatorias + Controles de Vuelo Canario y Cola Secuencial */}
+            <div className="fs-card p-5 space-y-4">
+              <h3 className="text-sm font-extrabold text-[var(--text-primary)] flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4" style={{ color: 'var(--sage-text)' }} />
+                B. Checklist de las 4 Reglas Obligatorias y Disparo Secuencial
+              </h3>
+
+              <div className="space-y-2 text-xs">
+                {/* Regla 1: Cola Secuencial */}
+                <div className="fs-inset p-3 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-[var(--text-primary)]">
+                      1. Cola Secuencial 1 por 1 (Cero peticiones paralelas)
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Protege el orden de correlativos ({cfg.serieFactura}-{String(cfg.correlativoInicial).padStart(8, '0')}...) y evita bloqueos SOAP.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[11px] text-[var(--text-muted)]">Pausa:</span>
+                    <select
+                      value={pausaMsCola}
+                      onChange={(e) => setPausaMsCola(parseInt(e.target.value, 10))}
+                      className="fs-input py-1! px-2! text-xs font-mono-num font-bold"
+                    >
+                      <option value={350}>350 ms</option>
+                      <option value={450}>450 ms</option>
+                      <option value={650}>650 ms</option>
+                      <option value={1000}>1000 ms</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Regla 2: Serie F001 + Vuelo Canario */}
+                <div className={`p-3 rounded-xl flex items-center justify-between gap-2 ${serieValidaSendBill ? 'fs-inset' : 'fs-pill-rose'}`}>
+                  <div>
+                    <div className="font-bold">
+                      2. Vuelo Canario de 1 Sola Factura Primero ({cfg.serieFactura}-{String(cfg.correlativoInicial).padStart(8, '0')})
+                    </div>
+                    <div className="text-[11px] opacity-85">
+                      {!serieValidaSendBill
+                        ? `¡Atención! Cambia la serie "${cfg.serieFactura}" a "F001" en Paso 1 (SUNAT sendBill exige serie F para Facturas).`
+                        : environment === 'PRODUCCION' && !canaryVerifiedProd
+                          ? 'Obligatorio ejecutar primero el Vuelo Canario antes de habilitar el lote completo en Producción.'
+                          : 'Verifica ResponseCode = 0, IGV 10.5% y QR antes de lanzar todo el bloque.'}
+                    </div>
+                  </div>
+                  {canaryVerifiedProd && (
+                    <span className="px-2 py-0.5 rounded-full fs-pill-sage text-[10px] font-bold shrink-0">
+                      Canario OK
+                    </span>
+                  )}
+                </div>
+
+                {/* Regla 3: Ventana Legal de Fecha de Emisión */}
+                <div
+                  className={`p-3 rounded-xl flex flex-wrap items-center justify-between gap-2 ${
+                    validacionFechaLegal.valida ? 'fs-pill-sage' : 'fs-pill-peach'
+                  }`}
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-bold">
+                      3. Ventana Legal de Fecha de Emisión: <span className="font-mono-num">{cfg.fechaEmisionLegalSunat}</span>
+                    </div>
+                    <div className="text-[11px]">{validacionFechaLegal.mensaje}</div>
+                  </div>
+                  {!validacionFechaLegal.valida && (
+                    <button
+                      type="button"
+                      onClick={() => updateCfgAndRecalc({ fechaEmisionLegalSunat: validacionFechaLegal.fechaSugeridaCierre })}
+                      className="cursor-pointer px-2.5 py-1 rounded-lg bg-[var(--bg-card)] text-[var(--text-primary)] text-[11px] font-bold border border-[var(--border-soft)]"
+                    >
+                      Usar {validacionFechaLegal.fechaSugeridaCierre}
+                    </button>
+                  )}
+                </div>
+
+                {/* Regla 4: Anulación lista */}
+                <div className="fs-inset p-3 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-[var(--text-primary)]">
+                      4. Anulación Lista (Nota de Crédito 07 y Comunicación de Baja RA)
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Integrada en la Pestaña 3 y en cada fila emitida para revertir cualquier error de inmediato.
+                    </div>
+                  </div>
+                  <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--sage-text)' }} />
+                </div>
+              </div>
+
+              {/* Botones de Acción: Vuelo Canario y Lote Secuencial */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <button
+                  type="button"
+                  disabled={queueRunning || !comprobantesCola.length}
+                  onClick={() => ejecutarColaSecuencialSendBill(true)}
+                  className="cursor-pointer py-3 px-4 rounded-xl fs-btn-primary text-xs font-extrabold flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Play className="w-4 h-4 shrink-0" />
+                  1. Vuelo Canario (Emitir SOLO 1ra Factura en {environment})
+                </button>
+
+                {queueRunning ? (
                   <button
                     type="button"
                     onClick={() => {
-                      setTipoComp('01');
-                      setTipoDoc('6');
-                      if (numDoc === '-') setNumDoc('');
-                      if (nombreCli === 'CLIENTES VARIOS') setNombreCli('');
+                      stopQueueRef.current = true;
                     }}
-                    className={`cursor-pointer py-2.5 px-3 rounded-xl font-bold border ${
-                      tipoComp === '01' ? 'fs-pill-sky' : 'fs-btn-soft'
-                    }`}
+                    className="cursor-pointer py-3 px-4 rounded-xl fs-pill-rose text-xs font-extrabold flex items-center justify-center gap-2"
                   >
-                    Factura Electrónica ({penaCfg.serieFacturaSee})
+                    <Pause className="w-4 h-4 shrink-0" />
+                    Detener Cola ({queueProgress.done}/{queueProgress.total})
                   </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={
+                      !comprobantesCola.length ||
+                      (environment === 'PRODUCCION' && !canaryVerifiedProd && comprobantesCola.length > 1)
+                    }
+                    onClick={() => ejecutarColaSecuencialSendBill(false)}
+                    className="cursor-pointer py-3 px-4 rounded-xl fs-btn-sage text-xs font-extrabold flex items-center justify-center gap-2 disabled:opacity-45"
+                  >
+                    {environment === 'PRODUCCION' && !canaryVerifiedProd && comprobantesCola.length > 1 ? (
+                      <Lock className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <Send className="w-4 h-4 shrink-0" />
+                    )}
+                    2. Emitir Lote Secuencial ({comprobantesCola.length} Fact. en {environment})
+                  </button>
+                )}
+              </div>
+
+              {queueRunning && (
+                <div className="fs-inset p-3.5 space-y-2">
+                  <div className="flex justify-between text-xs font-bold">
+                    <span>Firmando y enviando {queueProgress.currentDoc}...</span>
+                    <span className="font-mono-num">
+                      {queueProgress.done} / {queueProgress.total}
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-[var(--bg-card)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${queueProgress.total > 0 ? (queueProgress.done / queueProgress.total) * 100 : 10}%`,
+                        backgroundColor: 'var(--sage-bg)',
+                      }}
+                    />
+                  </div>
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">Documento</label>
-                  <select
-                    value={tipoComp === '01' && modoLiquidacion === 'UNICA' ? '6' : tipoDoc}
-                    disabled={tipoComp === '01' && modoLiquidacion === 'UNICA'}
-                    onChange={(e) => {
-                      const v = e.target.value as TipoDocIdentidad;
-                      setTipoDoc(v);
-                      if (v === '0') {
-                        setNumDoc('-');
-                        setNombreCli('CLIENTES VARIOS');
-                      } else if (numDoc === '-') {
-                        setNumDoc('');
-                        setNombreCli('');
-                      }
-                    }}
-                    className="fs-input w-full px-2.5 py-2"
-                  >
-                    <option value="0">Clientes Varios (&lt; S/ 700)</option>
-                    <option value="1">DNI (8 dígitos)</option>
-                    <option value="7">Pasaporte (Turista Ext.)</option>
-                    <option value="4">Carnet Extranjería</option>
-                    <option value="6">RUC (11 dígitos)</option>
-                  </select>
-                </div>
-                <div className="sm:col-span-8">
-                  <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                    Número RUC / DNI / Pasaporte
-                  </label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={numDoc}
-                      onChange={(e) => setNumDoc(e.target.value)}
-                      className="fs-input w-full px-3 py-2 font-mono-num"
-                    />
-                    {(tipoDoc === '6' || tipoDoc === '1' || tipoComp === '01') && (
-                      <button
-                        type="button"
-                        onClick={handleConsultarDocCheckout}
-                        disabled={lookupLoading}
-                        className="cursor-pointer px-3 py-2 rounded-xl fs-pill-sky font-bold shrink-0"
-                      >
-                        {lookupLoading ? '...' : 'Consultar'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-[var(--text-muted)]">
+                <a
+                  href="https://e-consulta.sunat.gob.pe/ol-ti-itconsvalicpe/ConsValiCpe.htm"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-bold hover:underline"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Abrir Consulta Oficial de Validez CPE SUNAT
+                </a>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                    Razón Social / Nombre Cliente
-                  </label>
-                  <input
-                    type="text"
-                    value={nombreCli}
-                    onChange={(e) => setNombreCli(e.target.value)}
-                    className="fs-input w-full px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                    Glosa en Comprobante
-                  </label>
-                  <select
-                    value={modoGlosa}
-                    onChange={(e) => setModoGlosa(e.target.value as 'DETALLADO' | 'POR_CONSUMO')}
-                    className="fs-input w-full px-3 py-2 font-semibold"
-                  >
-                    <option value="DETALLADO">Detallar cada plato, entrada y bebida</option>
-                    <option value="POR_CONSUMO">Consolidar en 1 línea ("Por Consumo")</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">Medio de Pago</label>
-                  <select
-                    value={medioPago}
-                    onChange={(e) => setMedioPago(e.target.value as MedioPagoPena)}
-                    className="fs-input w-full px-3 py-2"
-                  >
-                    {(Object.keys(MEDIOS_PAGO_META) as MedioPagoPena[]).map((mp) => (
-                      <option key={mp} value={mp}>
-                        {MEDIOS_PAGO_META[mp]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-[var(--text-muted)] mb-1">
-                    N° Operación POS / Yape / Voucher (Opcional)
-                  </label>
-                  <input
-                    type="text"
-                    value={refPago}
-                    onChange={(e) => setRefPago(e.target.value)}
-                    placeholder="Ej. OP-48291"
-                    className="fs-input w-full px-3 py-2 font-mono-num"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {calculoMesa.importeTotal >= 700 && tipoComp === '03' && tipoDoc === '0' && modoLiquidacion === 'UNICA' && (
-              <div className="p-3 rounded-xl fs-pill-rose text-xs flex items-center gap-2 font-semibold">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                Atención SUNAT: Para boletas ≥ S/ 700.00 es obligatorio ingresar DNI, Pasaporte o dividir la cuenta.
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border-soft)]">
-              <button
-                type="button"
-                onClick={() => handleConfirmarEmisionSee(false)}
-                className="fs-btn-primary py-3 px-4 text-xs sm:text-sm flex items-center justify-center gap-2"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                Registrar Comprobante SEE
-              </button>
-              <button
-                type="button"
-                onClick={() => handleConfirmarEmisionSee(true)}
-                className="fs-btn-sage py-3 px-4 text-xs sm:text-sm flex items-center justify-center gap-2 shadow-sm"
-              >
-                <Printer className="w-4 h-4" />
-                Emitir + Descargar Ticket 80mm PDF
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =================================================================== */}
-      {/* MÓDULO 2: RESERVAS DE GRUPOS Y AGENCIAS TURÍSTICAS                  */}
-      {/* =================================================================== */}
-      {subTab === 'RESERVAS' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Reservas / Vouchers */}
-          <div className="lg:col-span-7 space-y-4">
-            <form onSubmit={handleCrearReserva} className="fs-card p-5 space-y-3">
-              <h3 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-2">
-                <CalendarClock className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
-                Nueva Reserva / Voucher de Grupo Show
-              </h3>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                <div>
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Fecha Función</label>
-                  <input
-                    type="date"
-                    value={resFecha}
-                    onChange={(e) => setResFecha(e.target.value)}
-                    className="fs-input w-full px-2.5 py-1.5"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Hora</label>
-                  <input
-                    type="time"
-                    value={resHora}
-                    onChange={(e) => setResHora(e.target.value)}
-                    className="fs-input w-full px-2.5 py-1.5"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Código File / Voucher</label>
-                  <input
-                    type="text"
-                    value={resFile}
-                    onChange={(e) => setResFile(e.target.value)}
-                    placeholder="FILE-402"
-                    className="fs-input w-full px-2.5 py-1.5 font-mono-num"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Mesa Sugerida</label>
-                  <select
-                    value={resMesaId}
-                    onChange={(e) => setResMesaId(e.target.value)}
-                    className="fs-input w-full px-2.5 py-1.5"
-                  >
-                    <option value="">Automática</option>
-                    {mesas.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.codigo} (Cap {m.capacidad})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs items-end">
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Agencia Turística</label>
-                  <select
-                    value={resAgenciaId}
-                    onChange={(e) => {
-                      const id = e.target.value;
-                      setResAgenciaId(id);
-                      const ag = agencias.find((a) => a.id === id);
-                      if (ag) setResTarifa(ag.tarifaCenaShowPax);
-                    }}
-                    className="fs-input w-full px-2.5 py-1.5"
-                  >
-                    <option value="">Reserva Directa</option>
-                    {agencias.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.nombreComercial}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Nombre Grupo / Pasajero</label>
-                  <input
-                    type="text"
-                    value={resGrupo}
-                    onChange={(e) => setResGrupo(e.target.value)}
-                    placeholder="Ej. Grupo Europa 10p"
-                    className="fs-input w-full px-2.5 py-1.5"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Pax Pagantes</label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={resPax}
-                    onChange={(e) => setResPax(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                    className="fs-input w-full px-2 py-1.5 font-mono-num text-center"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">S/ × Pax</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    value={resTarifa}
-                    onChange={(e) => setResTarifa(Math.max(0, parseFloat(e.target.value) || 0))}
-                    className="fs-input w-full px-2 py-1.5 font-mono-num text-right"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-xs text-[var(--text-muted)]">
-                  Total estimado reserva:{' '}
-                  <strong className="font-mono-num" style={{ color: 'var(--sage-text)' }}>
-                    S/ {formatFixed(resPax * resTarifa)}
-                  </strong>
-                </span>
-                <button type="submit" className="fs-btn-primary px-4 py-2 text-xs flex items-center gap-1.5">
-                  <Plus className="w-3.5 h-3.5" /> Registrar Reserva
+                <button
+                  type="button"
+                  onClick={() => downloadSunatSolExtensionZip(comprobantesCola)}
+                  className="cursor-pointer hover:underline font-semibold"
+                >
+                  Alternativa sin API: Descargar Extensión Portal SOL (.zip)
                 </button>
               </div>
-            </form>
-
-            {/* Lista de Reservas + Liquidación Consolidada */}
-            <div className="fs-card p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                  Vouchers y Reservas Programadas ({reservas.length})
-                </h3>
-                {selectedVoucherIds.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleLiquidarVouchersSeleccionados}
-                    className="fs-btn-sage px-3.5 py-1.5 text-xs flex items-center gap-1.5"
-                  >
-                    <Layers className="w-3.5 h-3.5" />
-                    Consolidar {selectedVoucherIds.length} Voucher(s) en 1 Factura
-                  </button>
-                )}
-              </div>
-
-              <div className="space-y-2">
-                {reservas.length === 0 ? (
-                  <p className="text-xs text-[var(--text-muted)] text-center py-6">
-                    Sin reservas registradas. Crea una arriba o presiona "Simular Noche de Show".
-                  </p>
-                ) : (
-                  reservas.map((r) => {
-                    const ag = agencias.find((a) => a.id === r.agenciaId);
-                    const checked = selectedVoucherIds.includes(r.id);
-                    return (
-                      <div key={r.id} className="fs-inset p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-                        <div className="flex items-start gap-2.5">
-                          {r.agenciaId && r.estado !== 'LIQUIDADA' && (
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() =>
-                                setSelectedVoucherIds((prev) =>
-                                  prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]
-                                )
-                              }
-                              className="mt-1 accent-[var(--accent-bg)]"
-                            />
-                          )}
-                          <div>
-                            <div className="font-bold text-[var(--text-primary)]">
-                              <span className="font-mono-num mr-1.5" style={{ color: 'var(--accent-text)' }}>
-                                {r.codigoFile}
-                              </span>
-                              {r.nombreGrupo}
-                            </div>
-                            <div className="text-[11px] text-[var(--text-muted)]">
-                              {r.fechaFuncion} {r.turnoHora} · {ag ? ag.nombreComercial : 'Directo'} ·{' '}
-                              <strong>{r.paxConfirmados} pax</strong> × S/ {formatFixed(r.tarifaPorPax)} ={' '}
-                              <strong style={{ color: 'var(--sage-text)' }}>
-                                S/ {formatFixed(r.paxConfirmados * r.tarifaPorPax)}
-                              </strong>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                              r.estado === 'LIQUIDADA'
-                                ? 'fs-pill-sage'
-                                : r.estado === 'EN_SALON'
-                                  ? 'fs-pill-accent'
-                                  : 'fs-pill-sky'
-                            }`}
-                          >
-                            {r.estado}
-                          </span>
-                          {r.estado === 'CONFIRMADA' && (
-                            <button
-                              type="button"
-                              onClick={() => handleAbrirMesaDesdeReserva(r)}
-                              className="fs-btn-primary px-2.5 py-1 text-[11px]"
-                            >
-                              Ingresar a Salón →
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
             </div>
           </div>
 
-          {/* Directorio de Agencias Turísticas */}
-          <div className="lg:col-span-5 fs-card p-5 space-y-4">
-            <h3 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-2">
-              <Users className="w-4 h-4" style={{ color: 'var(--accent-text)' }} />
-              Convenios con Agencias de Viajes ({agencias.length})
-            </h3>
-
-            <form onSubmit={handleCrearAgencia} className="fs-inset p-3.5 space-y-2.5 text-xs">
-              <input
-                type="text"
-                value={agRuc}
-                onChange={(e) => setAgRuc(e.target.value)}
-                placeholder="RUC Agencia (11 dígitos)"
-                className="fs-input w-full px-2.5 py-1.5 font-mono-num"
-              />
-              <input
-                type="text"
-                value={agRazon}
-                onChange={(e) => setAgRazon(e.target.value)}
-                placeholder="Razón Social Oficial"
-                className="fs-input w-full px-2.5 py-1.5"
-              />
-              <div className="grid grid-cols-3 gap-2">
-                <input
-                  type="text"
-                  value={agComercial}
-                  onChange={(e) => setAgComercial(e.target.value)}
-                  placeholder="Alias corto"
-                  className="fs-input px-2.5 py-1.5"
-                />
-                <input
-                  type="number"
-                  value={agTarifa}
-                  onChange={(e) => setAgTarifa(e.target.value)}
-                  placeholder="Tarifa S/"
-                  className="fs-input px-2.5 py-1.5 font-mono-num"
-                />
-                <select
-                  value={agCondicion}
-                  onChange={(e) => setAgCondicion(e.target.value as 'CONTADO' | 'CREDITO')}
-                  className="fs-input px-2 py-1.5"
-                >
-                  <option value="CREDITO">Crédito</option>
-                  <option value="CONTADO">Contado</option>
-                </select>
+          {/* BANDEJA DE RESULTADOS XML + CDR + PDF CON QR */}
+          <div className="fs-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-[var(--text-primary)]">
+                  Comprobantes Procesados en {environment} ({resultsCurrentEnv.length})
+                </h3>
+                <p className="text-xs text-[var(--text-muted)]">
+                  Cada comprobante conserva su <strong>XML UBL 2.1 firmado</strong>, su <strong>CDR oficial de respuesta SUNAT (ResponseCode)</strong> y su <strong>PDF con QR</strong>.
+                </p>
               </div>
-              <button type="submit" className="fs-btn-primary w-full py-2 text-xs">
-                + Guardar Agencia aliada
-              </button>
-            </form>
 
-            <div className="space-y-2 max-h-80 overflow-y-auto">
-              {agencias.map((ag) => (
-                <div key={ag.id} className="fs-inset p-3 flex items-center justify-between gap-2 text-xs">
-                  <div>
-                    <div className="font-bold text-[var(--text-primary)]">{ag.nombreComercial}</div>
-                    <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
-                      RUC {ag.ruc} · Pactado: <strong>S/ {formatFixed(ag.tarifaCenaShowPax)}/pax</strong> ({ag.condicionPago})
-                    </div>
-                  </div>
+              {resultsCurrentEnv.length > 0 && (
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => setAgencias((prev) => prev.filter((x) => x.id !== ag.id))}
-                    className="cursor-pointer p-1.5 rounded hover:bg-[var(--rose-soft)]"
-                    style={{ color: 'var(--rose-text)' }}
+                    onClick={handleDownloadFullResultsBundleZip}
+                    className="cursor-pointer px-3.5 py-2 rounded-xl fs-pill-sage text-xs font-bold flex items-center gap-1.5"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Archive className="w-4 h-4" />
+                    Descargar Todo (XML + CDR + PDF QR en .ZIP)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEmisionResults((prev) => prev.filter((x) => x.environment !== environment))
+                    }
+                    className="cursor-pointer px-3 py-2 rounded-xl fs-btn-soft text-xs font-bold"
+                  >
+                    Limpiar Historial {environment}
                   </button>
                 </div>
-              ))}
+              )}
             </div>
+
+            {resultsCurrentEnv.length === 0 ? (
+              <div className="fs-inset p-6 text-center text-xs text-[var(--text-muted)]">
+                Aún no se han enviado comprobantes en modo <strong>{environment}</strong>. Pulsa <strong>"1. Vuelo Canario"</strong> arriba para probar tu primera factura firmada y verificar <code>ResponseCode = 0</code>.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-[460px]">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[var(--bg-inset)] text-[var(--text-muted)] uppercase sticky top-0">
+                    <tr>
+                      <th className="p-2.5">Comprobante</th>
+                      <th className="p-2.5">Entorno</th>
+                      <th className="p-2.5">Estado CDR SUNAT</th>
+                      <th className="p-2.5 text-right">IGV</th>
+                      <th className="p-2.5 text-right">Total</th>
+                      <th className="p-2.5 text-center">Descargas Oficiales</th>
+                      <th className="p-2.5 text-right">Anular</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-soft)]">
+                    {resultsCurrentEnv.map((r) => (
+                      <tr key={`${r.environment}_${r.docId}_${r.timestamp}`} className="hover:bg-[var(--bg-hover)]/60">
+                        <td className="p-2.5 font-mono-num">
+                          <div className="font-extrabold text-[var(--text-primary)]">{r.docId}</div>
+                          <div className="text-[10px] text-[var(--text-muted)]">{r.notaRef} · {r.fechaEmision}</div>
+                        </td>
+                        <td className="p-2.5">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${r.environment === 'BETA' ? 'fs-pill-sky' : 'fs-pill-rose'}`}>
+                            {r.environment}
+                          </span>
+                        </td>
+                        <td className="p-2.5 max-w-xs">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`px-2 py-0.5 rounded font-mono-num text-[10px] font-bold ${
+                                r.status === 'ACEPTADA' ? 'fs-pill-sage' : 'fs-pill-rose'
+                              }`}
+                            >
+                              Cod: {r.responseCode}
+                            </span>
+                            <span className="font-semibold truncate" title={r.description}>
+                              {r.description}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="p-2.5 text-right font-mono-num">S/ {formatFixed(r.igvTotal)}</td>
+                        <td className="p-2.5 text-right font-mono-num font-extrabold">S/ {formatFixed(r.importeTotal)}</td>
+                        <td className="p-2.5">
+                          <div className="flex items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                triggerDownload(
+                                  new Blob([r.signedXml], { type: 'application/xml' }),
+                                  r.xmlFileName
+                                )
+                              }
+                              className="cursor-pointer px-2 py-1 rounded fs-btn-soft text-[10px] font-bold inline-flex items-center gap-1"
+                              title="Descargar XML UBL 2.1 Firmado"
+                            >
+                              <FileCode2 className="w-3 h-3" /> XML
+                            </button>
+
+                            {r.cdrZipBase64 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const bin = atob(r.cdrZipBase64!);
+                                  const arr = new Uint8Array(bin.length);
+                                  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                                  triggerDownload(
+                                    new Blob([arr], { type: 'application/zip' }),
+                                    `R-${r.xmlFileName.replace(/\.xml$/i, '.zip')}`
+                                  );
+                                }}
+                                className="cursor-pointer px-2 py-1 rounded fs-pill-sage text-[10px] font-bold"
+                                title="Descargar Constancia de Recepción CDR oficial SUNAT"
+                              >
+                                CDR
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const blob = await generateOfficialElectronicInvoicePdfBlob({
+                                  rec: r.recordSnapshot,
+                                  emisor: emisorEfectivo,
+                                  docId: r.docId,
+                                  digestValue: r.digestValue,
+                                  qrText: r.qrText,
+                                  environment: r.environment,
+                                  cdrDescription: r.description,
+                                });
+                                triggerDownload(blob, `PDF-${r.docId}.pdf`);
+                              }}
+                              className="cursor-pointer px-2 py-1 rounded fs-pill-sky text-[10px] font-bold"
+                              title="Descargar PDF de Factura Electrónica con Código QR"
+                            >
+                              PDF QR
+                            </button>
+                          </div>
+                        </td>
+                        <td className="p-2.5 text-right">
+                          {!r.docId.startsWith('FC') && r.status === 'ACEPTADA' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNcTargetDocId(r.docId);
+                                setActiveTab('ANULACION_BAJA');
+                              }}
+                              className="cursor-pointer px-2.5 py-1 rounded fs-pill-peach text-[10px] font-bold"
+                            >
+                              NC / Baja
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* =================================================================== */}
-      {/* MÓDULO 3: CARTA Y DOBLE TARIFARIO (PÚBLICO VS AGENCIA)              */}
-      {/* =================================================================== */}
-      {subTab === 'CARTA' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <form onSubmit={handleCrearProductoCarta} className="lg:col-span-4 fs-card p-5 space-y-3 text-xs">
-            <h3 className="text-sm font-bold text-[var(--text-primary)]">Nuevo Plato / Paquete / Bebida</h3>
+      {/* ======================================================================== */}
+      {/* PASO 3: ANULACIÓN RÁPIDA — NOTA DE CRÉDITO (07) Y COMUNICACIÓN DE BAJA RA */}
+      {/* ======================================================================== */}
+      {activeTab === 'ANULACION_BAJA' && (
+        <div className="space-y-5">
+          <div className="fs-card p-5 space-y-4">
             <div>
-              <label className="block text-[11px] text-[var(--text-muted)] mb-1">Categoría</label>
-              <select
-                value={pCat}
-                onChange={(e) => setPCat(e.target.value as CategoriaCartaPena)}
-                className="fs-input w-full px-3 py-2"
-              >
-                {(Object.keys(CATEGORIAS_META) as CategoriaCartaPena[]).map((c) => (
-                  <option key={c} value={c}>
-                    {CATEGORIAS_META[c]}
-                  </option>
-                ))}
-              </select>
+              <h3 className="text-sm font-extrabold text-[var(--text-primary)] flex items-center gap-2">
+                <FileWarning className="w-4 h-4" style={{ color: 'var(--peach-text)' }} />
+                Módulo de Reversión Inmediata: Nota de Crédito Electrónica (07) y Comunicación de Baja (RA)
+              </h3>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Una factura aceptada por SUNAT nunca se borra ni sobreescribe: anúlala en 1 clic emitiendo una <strong>Nota de Crédito (Serie FC01)</strong> vía <code>sendBill</code> o una <strong>Comunicación de Baja (RA)</strong> vía <code>sendSummary</code>.
+              </p>
             </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="block text-[11px] text-[var(--text-muted)] mb-1">Código</label>
-                <input
-                  type="text"
-                  value={pCodigo}
-                  onChange={(e) => setPCodigo(e.target.value)}
-                  placeholder="BAR-05"
-                  className="fs-input w-full px-2.5 py-2 font-mono-num"
-                />
-              </div>
-              <div className="col-span-2">
-                <label className="block text-[11px] text-[var(--text-muted)] mb-1">Nombre en Comprobante</label>
-                <input
-                  type="text"
-                  value={pNombre}
-                  onChange={(e) => setPNombre(e.target.value)}
-                  placeholder="Ej. Maracuyá Sour"
-                  className="fs-input w-full px-2.5 py-2"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
               <div>
                 <label className="block text-[11px] font-bold text-[var(--text-secondary)] mb-1">
-                  Precio Público c/IGV (S/)
+                  Serie Nota Crédito
                 </label>
                 <input
-                  type="number"
-                  step="0.5"
-                  min="0"
-                  value={pPub}
-                  onChange={(e) => setPPub(e.target.value)}
-                  placeholder="32.00"
-                  className="fs-input w-full px-2.5 py-2 font-mono-num"
+                  type="text"
+                  value={ncSerie}
+                  onChange={(e) => setNcSerie(e.target.value.toUpperCase().trim())}
+                  className="w-full fs-input font-mono-num font-bold"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-bold mb-1" style={{ color: 'var(--sky-text)' }}>
-                  Tarifa Agencia c/IGV (S/)
+                <label className="block text-[11px] font-bold text-[var(--text-secondary)] mb-1">
+                  Siguiente Correlativo NC
                 </label>
                 <input
                   type="number"
-                  step="0.5"
-                  min="0"
-                  value={pAg}
-                  onChange={(e) => setPAg(e.target.value)}
-                  placeholder="28.00"
-                  className="fs-input w-full px-2.5 py-2 font-mono-num"
+                  min="1"
+                  value={ncCorrelativo}
+                  onChange={(e) => setNcCorrelativo(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                  className="w-full fs-input font-mono-num font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-[var(--text-secondary)] mb-1">
+                  Tipo de Nota de Crédito (Cat. 09)
+                </label>
+                <select
+                  value={ncMotivoCod}
+                  onChange={(e) => setNcMotivoCod(e.target.value as typeof ncMotivoCod)}
+                  className="w-full fs-input"
+                >
+                  <option value="01">01 - Anulación de la operación</option>
+                  <option value="02">02 - Anulación por error en el RUC</option>
+                  <option value="03">03 - Corrección por error en la descripción</option>
+                  <option value="06">06 - Devolución total</option>
+                  <option value="07">07 - Devolución por ítem</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-[var(--text-secondary)] mb-1">
+                  Sustento / Motivo Oficial
+                </label>
+                <input
+                  type="text"
+                  value={ncSustento}
+                  onChange={(e) => setNcSustento(e.target.value)}
+                  className="w-full fs-input"
                 />
               </div>
             </div>
-            <button type="submit" className="fs-btn-sage w-full py-2.5 text-xs">
-              + Agregar a la Carta SEE
-            </button>
-          </form>
 
-          <div className="lg:col-span-8 fs-card overflow-hidden">
-            <div className="overflow-x-auto">
+            {/* Listado de facturas aceptadas listas para anular en 1 clic */}
+            <div className="overflow-x-auto border border-[var(--border-soft)] rounded-xl">
               <table className="w-full text-xs text-left">
-                <thead className="bg-[var(--bg-inset)] text-[var(--text-muted)] uppercase border-b border-[var(--border-soft)]">
+                <thead className="bg-[var(--bg-inset)] text-[var(--text-muted)] uppercase">
                   <tr>
-                    <th className="p-3">Código</th>
-                    <th className="p-3">Producto / Paquete</th>
-                    <th className="p-3">Categoría</th>
-                    <th className="p-3 text-right">P. Público</th>
-                    <th className="p-3 text-right">Tarifa Agencia</th>
-                    <th className="p-3 text-right">Acción</th>
+                    <th className="p-2.5">Factura Emitida</th>
+                    <th className="p-2.5">Entorno</th>
+                    <th className="p-2.5">Cliente</th>
+                    <th className="p-2.5 text-right">Importe</th>
+                    <th className="p-2.5 text-right">Acciones de Anulación SUNAT</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-soft)]">
-                  {carta.map((prod) => (
-                    <tr key={prod.id} className="hover:bg-[var(--bg-hover)]">
-                      <td className="p-3 font-mono-num text-[var(--text-muted)]">{prod.codigo}</td>
-                      <td className="p-3 font-bold text-[var(--text-primary)]">{prod.nombre}</td>
-                      <td className="p-3 text-[var(--text-secondary)]">{CATEGORIAS_META[prod.categoria]}</td>
-                      <td className="p-3 text-right font-mono-num font-bold whitespace-nowrap" style={{ color: 'var(--sage-text)' }}>
-                        S/ {formatFixed(prod.precioPublico)}
-                      </td>
-                      <td className="p-3 text-right font-mono-num font-bold whitespace-nowrap" style={{ color: 'var(--sky-text)' }}>
-                        S/ {formatFixed(prod.precioAgencia)}
-                      </td>
-                      <td className="p-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setCarta((prev) => prev.filter((x) => x.id !== prod.id))}
-                          className="cursor-pointer p-1.5 rounded hover:bg-[var(--rose-soft)]"
-                          style={{ color: 'var(--rose-text)' }}
+                  {emisionResults
+                    .filter((r) => r.status === 'ACEPTADA' && !r.docId.startsWith('FC'))
+                    .map((item) => {
+                      const highlighted = ncTargetDocId === item.docId;
+                      return (
+                        <tr
+                          key={`an_${item.environment}_${item.docId}`}
+                          style={highlighted ? { backgroundColor: 'var(--peach-soft)' } : undefined}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          <td className="p-2.5 font-mono-num font-bold">{item.docId}</td>
+                          <td className="p-2.5">
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${item.environment === 'BETA' ? 'fs-pill-sky' : 'fs-pill-rose'}`}>
+                              {item.environment}
+                            </span>
+                          </td>
+                          <td className="p-2.5">{item.razonSocialCliente} ({item.rucCliente})</td>
+                          <td className="p-2.5 text-right font-mono-num font-bold">S/ {formatFixed(item.importeTotal)}</td>
+                          <td className="p-2.5 text-right">
+                            <div className="inline-flex flex-wrap justify-end gap-2">
+                              <button
+                                type="button"
+                                disabled={processingAnulacion}
+                                onClick={() => handleEmitirNotaCreditoDirecta(item)}
+                                className="cursor-pointer px-3 py-1.5 rounded-lg fs-btn-primary text-[11px] font-bold disabled:opacity-50"
+                              >
+                                Emitir Nota Crédito ({ncSerie}-{ncCorrelativo})
+                              </button>
+                              <button
+                                type="button"
+                                disabled={processingAnulacion}
+                                onClick={() => handleEnviarComunicacionBaja(item)}
+                                className="cursor-pointer px-3 py-1.5 rounded-lg fs-pill-rose text-[11px] font-bold disabled:opacity-50"
+                              >
+                                Comunicación de Baja (RA)
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  {emisionResults.filter((r) => r.status === 'ACEPTADA' && !r.docId.startsWith('FC')).length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="p-5 text-center text-[var(--text-muted)]">
+                        Cuando emitas facturas (en BETA o Producción), aparecerán aquí listas para generar Nota de Crédito (07) o Comunicación de Baja (RA) en 1 clic.
                       </td>
                     </tr>
-                  ))}
+                  )}
                 </tbody>
               </table>
             </div>
           </div>
-        </div>
-      )}
 
-      {/* =================================================================== */}
-      {/* MÓDULO 4: HISTORIAL DE TICKETS 80MM, QR SUNAT Y ENVÍO SEE-SOL       */}
-      {/* =================================================================== */}
-      {subTab === 'TICKETS' && (
-        <div className="fs-card overflow-hidden">
-          <div className="p-4 border-b border-[var(--border-soft)] flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                Comprobantes Emitidos desde el SEE Peña Show ({tickets.length})
-              </h3>
-              <p className="text-xs text-[var(--text-muted)]">
-                Reimprima Tickets Térmicos 80mm con QR SUNAT, descargue XML UBL 2.1 o abra en el asistente Portal SOL.
-              </p>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="bg-[var(--bg-inset)] text-[var(--text-muted)] uppercase border-b border-[var(--border-soft)]">
-                <tr>
-                  <th className="p-3">Serie-Número</th>
-                  <th className="p-3">Mesa / Pax</th>
-                  <th className="p-3">Cliente</th>
-                  <th className="p-3">Medio Pago</th>
-                  <th className="p-3 text-right">Base / IGV</th>
-                  <th className="p-3 text-right">Total</th>
-                  <th className="p-3 text-right">Acciones SEE</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-soft)]">
-                {tickets.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="p-8 text-center text-[var(--text-muted)]">
-                      Aún no hay tickets emitidos en esta función. Liquide una mesa en <strong>1. Salón & Comandas POS</strong>.
-                    </td>
-                  </tr>
-                ) : (
-                  tickets.map((tk) => {
-                    const compMatch = comprobantesGlobales.find((c) => c.id === tk.comprobanteId);
-                    return (
-                      <tr key={tk.id} className="hover:bg-[var(--bg-hover)]">
-                        <td className="p-3 font-mono-num">
-                          <div className="font-bold text-[var(--text-primary)]">{tk.serieNumero}</div>
-                          <div className="text-[10px] text-[var(--text-muted)]">
-                            {new Date(tk.fechaHora).toLocaleTimeString('es-PE', {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </div>
-                        </td>
-                        <td className="p-3">
-                          <div className="font-bold">{tk.mesaCodigo}</div>
-                          <div className="text-[10px] text-[var(--text-muted)]">{tk.pax} pax</div>
-                        </td>
-                        <td className="p-3 max-w-[200px]">
-                          <div className="font-semibold truncate">{tk.clienteNombre}</div>
-                          <div className="text-[11px] font-mono-num text-[var(--text-muted)]">{tk.clienteDoc}</div>
-                        </td>
-                        <td className="p-3 text-[11px]">{MEDIOS_PAGO_META[tk.medioPago]}</td>
-                        <td className="p-3 text-right font-mono-num">
-                          <div>B: {formatFixed(tk.opGravada)}</div>
-                          <div className="text-[10px]" style={{ color: 'var(--sky-text)' }}>
-                            I ({tk.tasaIgv}%): {formatFixed(tk.igv)}
-                          </div>
-                        </td>
-                        <td className="p-3 text-right font-mono-num font-extrabold" style={{ color: 'var(--sage-text)' }}>
-                          S/ {formatFixed(tk.importeTotal)}
-                        </td>
-                        <td className="p-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            {compMatch && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const blob = generateTicket80mmPdfBlob(compMatch, penaCfg, emisorGeneral, tk);
-                                    triggerDownload(blob, `Ticket_80mm_${tk.serieNumero}.pdf`);
-                                  }}
-                                  className="cursor-pointer px-2.5 py-1.5 rounded-lg fs-pill-sage text-[11px] font-bold flex items-center gap-1"
-                                  title="Descargar Ticket Térmico 80mm con QR SUNAT"
-                                >
-                                  <Printer className="w-3.5 h-3.5" /> 80mm
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const xml = generateUbl21Xml(compMatch, emisorGeneral);
-                                    triggerDownload(
-                                      new Blob([xml], { type: 'application/xml' }),
-                                      `${tk.serieNumero}.xml`
-                                    );
-                                  }}
-                                  className="cursor-pointer p-1.5 rounded-lg fs-pill-sky"
-                                  title="Descargar XML UBL 2.1"
-                                >
-                                  <Code2 className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onJumpToEmitSol(compMatch.id)}
-                                  className="cursor-pointer p-1.5 rounded-lg fs-pill-accent"
-                                  title="Abrir en Asistente Portal SUNAT SOL"
-                                >
-                                  <Rocket className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* =================================================================== */}
-      {/* MÓDULO 5: CIERRE DE FUNCIÓN, PAX Y ARQUEO DE CAJA                   */}
-      {/* =================================================================== */}
-      {subTab === 'CIERRE' && (
-        <div className="space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-base font-extrabold text-[var(--text-primary)]">
-                Cierre de Función y Arqueo de Caja SEE
-              </h3>
-              <p className="text-xs text-[var(--text-muted)]">
-                Consolidado de ventas, medios de pago, liquidaciones de agencias e impuestos de la jornada.
-              </p>
-            </div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => exportCierreFuncionPenaExcel(tickets, agencias, penaCfg)}
-                className="fs-btn-sage px-4 py-2 text-xs flex items-center gap-1.5"
-              >
-                <FileSpreadsheet className="w-4 h-4" />
-                Exportar Cierre de Función (.xlsx)
-              </button>
-              {tickets.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (confirm('¿Iniciar nueva jornada limpiando el arqueo de tickets de esta función? (Los comprobantes ya registrados en tu Bandeja General se conservan).')) {
-                      setTickets([]);
-                    }
-                  }}
-                  className="cursor-pointer px-3 py-2 rounded-xl fs-pill-rose text-xs font-bold"
-                >
-                  Reiniciar Turno
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="p-4 rounded-2xl fs-pill-sage">
-              <div className="text-[11px] font-bold uppercase">Total Venta Función</div>
-              <div className="text-2xl font-extrabold font-mono-num mt-1">
-                S/ {formatFixed(kpisCierre.totalRecaudado)}
-              </div>
-              <div className="text-[11px] mt-0.5">
-                {kpisCierre.facturas} Facturas · {kpisCierre.boletas} Boletas
-              </div>
-            </div>
-
-            <div className="fs-card p-4">
-              <div className="text-[11px] font-bold uppercase text-[var(--text-muted)]">Asistencia & Ticket Prom.</div>
-              <div className="text-2xl font-extrabold font-mono-num text-[var(--text-primary)] mt-1">
-                {kpisCierre.totalPax} <span className="text-xs font-semibold">pax</span>
-              </div>
-              <div className="text-[11px] text-[var(--text-muted)] mt-0.5 font-mono-num">
-                Promedio: S/ {formatFixed(kpisCierre.ticketPromedioPax)} / pax
-              </div>
-            </div>
-
-            <div className="fs-card p-4">
-              <div className="text-[11px] font-bold uppercase text-[var(--text-muted)]">Base Imponible Neta</div>
-              <div className="text-2xl font-extrabold font-mono-num text-[var(--text-primary)] mt-1">
-                S/ {formatFixed(kpisCierre.totalGravada)}
-              </div>
-              <div className="text-[11px] text-[var(--text-muted)] mt-0.5">Venta limpia sin impuestos</div>
-            </div>
-
-            <div className="p-4 rounded-2xl fs-pill-sky">
-              <div className="text-[11px] font-bold uppercase">IGV + Recargo Función</div>
-              <div className="text-2xl font-extrabold font-mono-num mt-1">
-                S/ {formatFixed(kpisCierre.totalIgv)}
-              </div>
-              <div className="text-[11px] mt-0.5 font-mono-num">
-                Recargo Consumo: S/ {formatFixed(kpisCierre.totalRecargo)}
-              </div>
-            </div>
-          </div>
-
-          {/* Tabla de Arqueo por Medio de Pago */}
-          <div className="fs-card p-5 space-y-3">
-            <h4 className="text-sm font-bold text-[var(--text-primary)]">
-              Desglose de Arqueo por Medio de Pago
-            </h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {(Object.keys(MEDIOS_PAGO_META) as MedioPagoPena[]).map((mp) => {
-                const row = kpisCierre.porMedio.get(mp) || { count: 0, total: 0 };
-                return (
-                  <div key={mp} className="fs-inset p-3.5 flex items-center justify-between">
+          {/* Tickets de Comunicación de Baja RA */}
+          {bajasList.length > 0 && (
+            <div className="fs-card p-5 space-y-3">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
+                Comunicaciones de Baja Enviadas (RA · Consulta de Ticket)
+              </h4>
+              <div className="space-y-2">
+                {bajasList.map((b) => (
+                  <div key={b.id} className="fs-inset p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                     <div>
-                      <div className="text-xs font-bold text-[var(--text-primary)]">{MEDIOS_PAGO_META[mp]}</div>
-                      <div className="text-[11px] text-[var(--text-muted)]">{row.count} operación(es)</div>
+                      <div className="font-bold text-[var(--text-primary)] font-mono-num">
+                        {b.docId} · Ticket: {b.ticket} ({b.environment})
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        Comprobante(s): {b.comprobantesAfectados.join(', ')} — {b.mensaje}
+                      </div>
                     </div>
-                    <div className="text-base font-extrabold font-mono-num" style={{ color: 'var(--sage-text)' }}>
-                      S/ {formatFixed(row.total)}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={processingAnulacion}
+                        onClick={() => handleConsultarTicketBaja(b)}
+                        className="cursor-pointer px-3 py-1.5 rounded-lg fs-pill-sky text-[11px] font-bold flex items-center gap-1"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        Consultar Ticket SUNAT
+                      </button>
+                      {b.cdrZipBase64 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const bin = atob(b.cdrZipBase64!);
+                            const arr = new Uint8Array(bin.length);
+                            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                            triggerDownload(new Blob([arr], { type: 'application/zip' }), `R-${b.docId}.zip`);
+                          }}
+                          className="cursor-pointer px-2.5 py-1.5 rounded-lg fs-pill-sage text-[11px] font-bold"
+                        >
+                          Descargar CDR Baja
+                        </button>
+                      )}
                     </div>
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
     </div>

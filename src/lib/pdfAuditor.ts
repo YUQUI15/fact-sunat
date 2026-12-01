@@ -95,8 +95,10 @@ export function auditSunatPdfBatch(
       // Si logramos extraer ítems detallados del PDF
       if (parsed.items.length > 0) {
         for (const item of parsed.items) {
-          const pConIgv = item.precioUnitarioConIgv;
-          const pSinIgv = item.valorUnitario;
+          const factorReal = item.cantidad === 1 && item.unidadesReales > 1 ? item.unidadesReales : 1;
+          const pConIgv = roundSunat(item.precioUnitarioConIgv / factorReal, 4);
+          const pSinIgv = roundSunat(item.valorUnitario / factorReal, 4);
+          const cantMostrada = item.unidadesReales || item.cantidad;
           let isBad = false;
           let motivo = '';
 
@@ -109,7 +111,7 @@ export function auditSunatPdfBatch(
 
             if (hitConIgv || hitSinIgvDirecto || hitBaseDeTarget) {
               isBad = true;
-              motivo = `Ítem "${item.descripcion.slice(0, 42)}" con precio unitario erróneo: Cant. ${item.cantidad} × V.U. ${formatFixed(pSinIgv, 4)} (c/IGV S/ ${formatFixed(pConIgv, 2)}).`;
+              motivo = `Ítem "${item.descripcion.slice(0, 42)}" con precio unitario erróneo: Cant. ${cantMostrada} × V.U. ${formatFixed(pSinIgv, 4)} (c/IGV S/ ${formatFixed(pConIgv, 2)}).`;
             }
           } else if (rules.modoPrecio === 'MENOR_QUE' && rules.precioMinimo > 0) {
             if (pConIgv < rules.precioMinimo - 0.005) {
@@ -245,7 +247,7 @@ export function auditSunatPdfBatch(
       rules.precioCorrectoReemplazo > 0
     ) {
       const targetItems = itemsObservados.length > 0 ? itemsObservados : parsed.items;
-      let cantidadTotal = targetItems.reduce((acc, it) => acc + it.cantidad, 0);
+      let cantidadTotal = targetItems.reduce((acc, it) => acc + (it.unidadesReales || it.cantidad), 0);
       if (cantidadTotal <= 0 && parsed.total && rules.precioErroneoObjetivo > 0) {
         cantidadTotal = Math.max(1, Math.round(parsed.total / rules.precioErroneoObjetivo));
       }

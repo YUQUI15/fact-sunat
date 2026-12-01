@@ -97,14 +97,17 @@ export const BandejaComprobantes: React.FC<BandejaComprobantesProps> = ({
       .filter((r) => r.estado !== 'ANULADO')
       .reduce(
         (acc, r) => {
+          const sign = r.tipoComprobante === '07' ? -1 : 1;
           const c = calculateComprobante(r);
+          const unid = r.items.reduce((u, it) => u + (it.cantidad || 1), 0);
           return {
-            gravada: roundSunat(acc.gravada + c.opGravada, 2),
-            igv: roundSunat(acc.igv + c.igvTotal, 2),
-            total: roundSunat(acc.total + c.importeTotal, 2),
+            unidades: roundSunat(acc.unidades + sign * unid, 2),
+            gravada: roundSunat(acc.gravada + sign * c.opGravada, 2),
+            igv: roundSunat(acc.igv + sign * c.igvTotal, 2),
+            total: roundSunat(acc.total + sign * c.importeTotal, 2),
           };
         },
-        { gravada: 0, igv: 0, total: 0 }
+        { unidades: 0, gravada: 0, igv: 0, total: 0 }
       );
   }, [filtrados]);
 
@@ -239,7 +242,7 @@ export const BandejaComprobantes: React.FC<BandejaComprobantesProps> = ({
             <div>
               <div className="text-xs font-bold text-[var(--text-primary)]">Cuadre vs Documentos Físicos</div>
               <div className="text-[11px] text-[var(--text-muted)]">
-                Sistema:{' '}
+                Sistema ({formatFixed(totalesFiltrados.unidades)} unid.):{' '}
                 <strong className="font-mono-num" style={{ color: 'var(--sage-text)' }}>
                   S/ {formatFixed(totalesFiltrados.total)}
                 </strong>

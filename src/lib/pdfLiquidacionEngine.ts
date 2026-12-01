@@ -4,6 +4,8 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { ComprobanteRecord, EmpresaEmisoraConfig, TipoComprobante } from '../types/sunat';
 import { parseSunatPdfFile, type ParsedSunatPdf } from './sunatPdfParser';
+import { DEFAULT_BATCH_CENAS_CONFIG, parsearTextoRelacionCenas } from './penaBatchAutomatizador';
+import { readAllSheetsNormalized } from './universalSpreadsheetParser';
 import { formatFixed, roundSunat } from './sunatMath';
 
 export interface LiquidacionRawEntry {
@@ -385,10 +387,16 @@ async function expandCandidateFiles(
             continue;
           }
 
-          if (zLower.endsWith('.pdf') || zLower.endsWith('.xml')) {
+          if (
+            zLower.endsWith('.pdf') ||
+            zLower.endsWith('.xml') ||
+            zLower.endsWith('.xlsx') ||
+            zLower.endsWith('.xls') ||
+            zLower.endsWith('.csv')
+          ) {
             const blob = await zEntry.async('blob');
             const extractedFile = new File([blob], zBase, {
-              type: zLower.endsWith('.pdf') ? 'application/pdf' : 'application/xml',
+              type: zLower.endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream',
             });
             processable.push({
               file: extractedFile,
@@ -413,7 +421,13 @@ async function expandCandidateFiles(
       continue;
     }
 
-    if (lower.endsWith('.pdf') || lower.endsWith('.xml')) {
+    if (
+      lower.endsWith('.pdf') ||
+      lower.endsWith('.xml') ||
+      lower.endsWith('.xlsx') ||
+      lower.endsWith('.xls') ||
+      lower.endsWith('.csv')
+    ) {
       processable.push(item);
     }
   }
@@ -422,22 +436,25 @@ async function expandCandidateFiles(
 }
 
 /**
- * Procesa lotes de 500 a 2,500+ archivos PDF/XML con concurrencia máxima de 4 hilos
+ * Procesa lotes de 500 a 2,500+ archivos PDF/XML/Excel/Relaciones con concurrencia máxima de 4 hilos
  * para mantener fluidez total de interfaz y bajo consumo de RAM.
  */
 export async function ingestMassiveSunatFiles(
   rawItems: Array<{ file: File; relativePath: string }>,
-  onProgress?: (info: { done: number; total: number; currentFile: string; sumaParcial: number }) => void
+  onProgress?: (info: { done: number; total: number; currentFile: string; sumaParcial: number }) => void,
+  tasaIgvDefecto = 10.5
 ): Promise<{
   entries: LiquidacionRawEntry[];
   skippedCdr: ArchivoDescartadoInfo[];
 }> {
   const { processable, skippedCdr } = await expandCandidateFiles(rawItems);
   const total = processable.length;
-  const entries: LiquidacionRawEntry[] = new Array(total);
+  const perFileResults: LiquidacionRawEntry[][] = new Array(total);
+  const deferredRelations: Array<{ idx: number; target: { file: File; relativePath: string }; parsed: ParsedSunatPdf }> = [];
 
   let done = 0;
   let sumaParcial = 0;
+  let individualSunatCount = 0;
   const CONCURRENCY = 4;
   let cursor = 0;
 
@@ -446,19 +463,108 @@ export async function ingestMassiveSunatFiles(
       const idx = cursor++;
       if (idx >= total) break;
       const target = processable[idx];
-      const parsed = await parseSunatPdfFile(target.file, target.relativePath);
-      entries[idx] = {
-        id: `liq_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-        file: target.file,
-        fileName: target.file.name,
-        relativePath: target.relativePath,
-        parsed,
-      };
-      done++;
-      if (parsed.total !== undefined && parsed.serieNumero) {
-        const sign = parsed.tipoComprobante === '07' ? -1 : 1;
-        sumaParcial = roundSunat(sumaParcial + sign * parsed.total, 2);
+      const lowerName = target.file.name.toLowerCase();
+
+      // Caso A: Libro Excel / CSV (.xlsx, .xls, .csv) -> leer el 100% de sus hojas y registros
+      if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls') || lowerName.endsWith('.csv')) {
+        try {
+          const { rows } = await readAllSheetsNormalized(target.file);
+          const tasaDec = (tasaIgvDefecto > 0 ? tasaIgvDefecto : 18) / 100;
+          const subEntries: LiquidacionRawEntry[] = rows.map((u, rIdx) => {
+            const cant = Math.max(1, u.cantidad || 1);
+            const fallbackTarifa = u.categoriaComensal === 'GUIA' ? 15 : 25;
+            const tot =
+              u.total !== undefined && u.total > 0
+                ? roundSunat(u.total, 2)
+                : u.precioUnitario !== undefined && u.precioUnitario > 0
+                  ? roundSunat(u.precioUnitario * cant, 2)
+                  : /\bCENAS?\b|Pasajero|Gu[ií]a/i.test(`${u.categoriaComensal || ''} ${u.descripcion}`)
+                    ? roundSunat(cant * fallbackTarifa, 2)
+                    : 0;
+            const sub = u.subtotal ?? roundSunat(tot / (1 + tasaDec), 2);
+            const igv = u.igv ?? roundSunat(tot - sub, 2);
+            const pu = cant > 0 ? roundSunat(tot / cant, 4) : tot;
+            const vu = cant > 0 ? roundSunat(sub / cant, 4) : sub;
+
+            const rawSerie = u.serieNumero?.split('-')[0] || 'REG0';
+            const rawNum = u.serieNumero?.split('-')[1] || u.reciboNota.replace(/\D/g, '') || String(rIdx + 1);
+            const numClean = rawNum.replace(/^0+/, '') || String(rIdx + 1);
+            const sn = `${rawSerie}-${numClean.padStart(6, '0')}`;
+
+            sumaParcial = roundSunat(sumaParcial + (u.tipoComprobante === '07' ? -tot : tot), 2);
+
+            return {
+              id: `xls_${Date.now()}_${idx}_${rIdx}`,
+              fileName: `${target.file.name} [Fila ${u.rowNumber}]`,
+              relativePath: `${target.relativePath}#${u.sheetName}:${u.rowNumber}`,
+              parsed: {
+                fileName: `${target.file.name} [Fila ${u.rowNumber}]`,
+                relativePath: `${target.relativePath}#${u.sheetName}:${u.rowNumber}`,
+                tipoComprobante: u.tipoComprobante || '01',
+                serie: rawSerie,
+                numero: numClean,
+                numeroInt: parseInt(numClean, 10) || rIdx + 1,
+                serieNumero: sn,
+                fechaEmision: u.fechaISO,
+                fechaServicioDetectada: u.fechaISO,
+                docCliente: u.docCliente || (u.razonSocialCliente ? 'SIN-DOC' : '20272990086'),
+                razonSocialCliente: u.razonSocialCliente || 'CLIENTES / REGISTRO EXCEL',
+                moneda: 'PEN',
+                formaPago: 'CONTADO',
+                opGravada: sub,
+                igv,
+                total: tot,
+                tasaIgvDetectada: tasaIgvDefecto,
+                cantidadItemsFacturados: cant,
+                unidadesServicioDetectadas: cant,
+                items: [
+                  {
+                    cantidad: cant,
+                    unidadesReales: cant,
+                    unidad: 'NIU',
+                    descripcion: u.descripcion,
+                    valorUnitario: vu,
+                    precioUnitarioConIgv: pu,
+                    totalLineaEstimado: tot,
+                    fechaServicioItem: u.fechaISO,
+                    rawLine: u.descripcion,
+                  },
+                ],
+                esOficialSunat: tot > 0,
+                rawTextPreview: u.descripcion,
+                fullText: u.descripcion,
+              },
+            };
+          });
+          perFileResults[idx] = subEntries;
+        } catch {
+          perFileResults[idx] = [];
+        }
+      } else {
+        // Caso B: PDF o XML
+        const parsed = await parseSunatPdfFile(target.file, target.relativePath);
+        if (parsed.esRelacionMultipagina) {
+          deferredRelations.push({ idx, target, parsed });
+          perFileResults[idx] = [];
+        } else {
+          if (parsed.esOficialSunat && parsed.total !== undefined && parsed.serieNumero) {
+            individualSunatCount++;
+            const sign = parsed.tipoComprobante === '07' ? -1 : 1;
+            sumaParcial = roundSunat(sumaParcial + sign * parsed.total, 2);
+          }
+          perFileResults[idx] = [
+            {
+              id: `liq_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              file: target.file,
+              fileName: target.file.name,
+              relativePath: target.relativePath,
+              parsed,
+            },
+          ];
+        }
       }
+
+      done++;
       if (onProgress && (done % 2 === 0 || done === total || total <= 30)) {
         onProgress({
           done,
@@ -467,7 +573,6 @@ export async function ingestMassiveSunatFiles(
           sumaParcial,
         });
       }
-      // Ceder el hilo principal cada pocos documentos para no congelar la pantalla en 500+ PDFs
       if (done % 8 === 0) {
         await new Promise((r) => setTimeout(r, 0));
       }
@@ -477,7 +582,80 @@ export async function ingestMassiveSunatFiles(
   const workersCount = Math.min(CONCURRENCY, Math.max(1, total));
   await Promise.all(Array.from({ length: workersCount }, () => worker()));
 
-  return { entries: entries.filter(Boolean), skippedCdr };
+  // Resolver relaciones multipágina (ej. PDF de 262 registros):
+  // - Si la carpeta YA contiene PDFs individuales oficiales de SUNAT, aislar la relación como no-comprobante para NO duplicar.
+  // - Si el usuario subió directamente su PDF de Relación para sacarle cuentas generales, expandir el 100% de sus filas!
+  for (const rel of deferredRelations) {
+    if (individualSunatCount === 0) {
+      const rows = parsearTextoRelacionCenas(rel.parsed.fullText, {
+        ...DEFAULT_BATCH_CENAS_CONFIG,
+        tasaIgv: tasaIgvDefecto,
+      });
+      if (rows.length > 0) {
+        perFileResults[rel.idx] = rows.map((r, rIdx) => {
+          const numClean = r.recibo.replace(/^0+/, '') || String(rIdx + 1);
+          return {
+            id: `rel_${Date.now()}_${rel.idx}_${rIdx}`,
+            fileName: `${rel.target.file.name} [Recibo ${r.recibo}]`,
+            relativePath: `${rel.target.relativePath}#Recibo-${r.recibo}`,
+            parsed: {
+              fileName: `${rel.target.file.name} [Recibo ${r.recibo}]`,
+              relativePath: `${rel.target.relativePath}#Recibo-${r.recibo}`,
+              tipoComprobante: '01',
+              serie: 'REC0',
+              numero: numClean,
+              numeroInt: parseInt(numClean, 10) || rIdx + 1,
+              serieNumero: `REC0-${r.recibo.padStart(6, '0')}`,
+              fechaEmision: r.fechaISO,
+              fechaServicioDetectada: r.fechaISO,
+              rucEmisor: rel.parsed.rucEmisor || DEFAULT_BATCH_CENAS_CONFIG.rucEmisor,
+              razonSocialEmisor: rel.parsed.razonSocialEmisor || DEFAULT_BATCH_CENAS_CONFIG.nombreComercialEmisor,
+              docCliente: DEFAULT_BATCH_CENAS_CONFIG.rucCliente,
+              razonSocialCliente: DEFAULT_BATCH_CENAS_CONFIG.razonSocialCliente,
+              moneda: 'PEN',
+              formaPago: 'CONTADO',
+              opGravada: r.subtotalBase,
+              igv: r.igvMonto,
+              total: r.total,
+              tasaIgvDetectada: tasaIgvDefecto,
+              cantidadItemsFacturados: r.cantidad,
+              unidadesServicioDetectadas: r.cantidad,
+              items: [
+                {
+                  cantidad: r.cantidad,
+                  unidadesReales: r.cantidad,
+                  unidad: 'NIU',
+                  descripcion: r.descripcionSunat,
+                  valorUnitario: parseFloat(r.valorUnitarioSunat),
+                  precioUnitarioConIgv: r.tarifaUnitariaConIgv,
+                  totalLineaEstimado: r.total,
+                  fechaServicioItem: r.fechaISO,
+                  rawLine: r.descripcionSunat,
+                },
+              ],
+              esOficialSunat: true,
+              rawTextPreview: r.descripcionSunat,
+              fullText: r.descripcionSunat,
+            },
+          };
+        });
+        continue;
+      }
+    }
+
+    // Si coexiste con facturas SUNAT individuales, mantener como archivo informativo excluido
+    perFileResults[rel.idx] = [
+      {
+        id: `rel_skip_${Date.now()}_${rel.idx}`,
+        file: rel.target.file,
+        fileName: rel.target.file.name,
+        relativePath: rel.target.relativePath,
+        parsed: rel.parsed,
+      },
+    ];
+  }
+
+  return { entries: perFileResults.flat().filter(Boolean), skippedCdr };
 }
 
 // ============================================================================
@@ -641,13 +819,17 @@ export function computeLiquidacionGeneral(
     const exoInaConSigno = roundSunat(signo * exoInaPenAbs, 2);
 
     let unidadesRaw =
-      p.items.length > 0
-        ? p.items.reduce((acc, it) => acc + (it.cantidad || 0), 0)
-        : 1;
+      p.unidadesServicioDetectadas ??
+      (p.items.length > 0
+        ? p.items.reduce((acc, it) => acc + (it.unidadesReales || it.cantidad || 0), 0)
+        : 1);
     if (p.items.length === 0 && tipo === '07' && p.docModificado) {
       const refDoc = bySerieNumeroOrig.get(p.docModificado);
       if (refDoc && refDoc.parsed.items.length > 0) {
-        const refUnits = refDoc.parsed.items.reduce((acc, it) => acc + (it.cantidad || 0), 0);
+        const refUnits = refDoc.parsed.items.reduce(
+          (acc, it) => acc + (it.unidadesReales || it.cantidad || 0),
+          0
+        );
         const refTotal = refDoc.parsed.total || totalOrig;
         unidadesRaw = refTotal > 0 ? roundSunat(refUnits * Math.min(1, totalOrig / refTotal), 2) : refUnits;
       }
@@ -915,13 +1097,16 @@ export function computeLiquidacionGeneral(
     const factorMoneda = c.moneda === 'USD' ? tc : 1;
     if (c.parsed.items.length > 0) {
       for (const it of c.parsed.items) {
-        const puRedondeado = roundSunat(it.precioUnitarioConIgv * factorMoneda, 2);
+        const unitsUse = it.unidadesReales || it.cantidad || 1;
+        const factorSplit = it.cantidad === 1 && unitsUse > 1 ? unitsUse : 1;
+        const puRedondeado = roundSunat((it.precioUnitarioConIgv / factorSplit) * factorMoneda, 2);
+        const vuEfectivo = roundSunat((it.valorUnitario / factorSplit) * factorMoneda, 4);
         const key = `${puRedondeado.toFixed(2)}_${c.tasaIgv}`;
         let entry = tarifaMap.get(key);
         if (!entry) {
           entry = {
             precioConIgv: puRedondeado,
-            valorSinIgv: roundSunat(it.valorUnitario * factorMoneda, 4),
+            valorSinIgv: vuEfectivo,
             tasaIgv: c.tasaIgv,
             docsSet: new Set(),
             unidadesNetas: 0,
@@ -931,7 +1116,7 @@ export function computeLiquidacionGeneral(
           tarifaMap.set(key, entry);
         }
         entry.docsSet.add(c.docKey);
-        entry.unidadesNetas = roundSunat(entry.unidadesNetas + c.signo * it.cantidad, 2);
+        entry.unidadesNetas = roundSunat(entry.unidadesNetas + c.signo * unitsUse, 2);
         entry.totalPen = roundSunat(entry.totalPen + c.signo * it.totalLineaEstimado * factorMoneda, 2);
       }
     } else {

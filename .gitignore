@@ -3,6 +3,11 @@ dist
 .vercel
 .env
 .env.local
+.env.*
+*.p12
+*.pfx
+*.pem
+*.key
 *.log
 .DS_Store
 tsconfig.tsbuildinfo

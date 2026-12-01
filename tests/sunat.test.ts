@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import * as XLSX from 'xlsx';
 import { describe, expect, it } from 'vitest';
 import {
   calculateComprobante,
@@ -24,8 +26,10 @@ import {
 import {
   convertirLoteCenasAComprobantes,
   DEFAULT_BATCH_CENAS_CONFIG,
+  importarExcelRelacionCenas,
   parsearTextoRelacionCenas,
 } from '../src/lib/penaBatchAutomatizador';
+import { readAllSheetsNormalized } from '../src/lib/universalSpreadsheetParser';
 import { buildAutoPilotoQueue } from '../src/lib/sunatSolExtensionBuilder';
 import {
   buildLiquidacionExcelBuffer,
@@ -681,5 +685,141 @@ describe('Liquidación Masiva de 500+ PDFs SUNAT (pdfLiquidacionEngine)', () => 
     // Excel Maestro de 7 hojas genera buffer binario válido
     const xlsxBuf = buildLiquidacionExcelBuffer(res, params, DEFAULT_CONFIG);
     expect(xlsxBuf.byteLength).toBeGreaterThan(5000);
+  });
+
+  it('lee el 100% de hojas y columnas desordenadas en Excel (.xlsx) con doble columna Pasajeros/Guías y omite fila TOTAL', async () => {
+    const wb = XLSX.utils.book_new();
+
+    // Hoja 1 (con margen vacío en Col A, títulos arriba, doble columna Pasajeros/Guías y fila TOTAL abajo)
+    const sheetEnero = XLSX.utils.aoa_to_sheet([
+      ['', 'CUADRO DE ATENCIONES ENERO 2026'],
+      ['', ''],
+      ['', 'FECHA', 'N° RECIBO', 'NOMBRES / DETALLE', 'PASAJEROS', 'GUIAS', 'TOTAL S/'],
+      ['', '03/01/2026', '000605', 'VICTOR RIVERO, HENRRY VALENCIA', 0, 4, 60],
+      ['', '04/01/2026', '000606', 'FAMILIA ZIMMER', 4, 1, 115], // 4 Pasajeros + 1 Guía en la misma fila!
+      ['', 'TOTAL GENERAL', '', '', 4, 5, 175], // Fila TOTAL que NO debe duplicarse!
+    ]);
+    XLSX.utils.book_append_sheet(wb, sheetEnero, 'Enero');
+
+    // Hoja 2 (orden distinto de columnas: Recibo | Fecha Serial Excel | Cant | Tipo | Nombres)
+    const sheetFebrero = XLSX.utils.aoa_to_sheet([
+      ['RECIBO', 'FECHA', 'CANT.', 'TIPO', 'COMENSALES', 'IMPORTE'],
+      ['000710', 45332, 3, 'Pasajero', 'GRUPO FRANCES', 'S/ 75.00'],
+      ['000711', 45333, 2, 'Guía', 'RAUL HUILLCA, JOSE MAMANI', 'S/ 30.00'],
+      ['SUBTOTAL', '', 5, '', '', 'S/ 105.00'],
+    ]);
+    XLSX.utils.book_append_sheet(wb, sheetFebrero, 'Febrero');
+
+    const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+    const mockFile = new File([buf], 'Cenas_MultiHoja_2026.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+
+    const { rows, sheetsProcessed } = await readAllSheetsNormalized(mockFile);
+    expect(sheetsProcessed).toEqual(['Enero', 'Febrero']);
+    // Fila 000605 (1) + Fila 000606 desdoblada en Pasajero y Guía (2) + 2 filas de Febrero = 5 registros exactos
+    expect(rows).toHaveLength(5);
+
+    const cenas = await importarExcelRelacionCenas(mockFile, DEFAULT_BATCH_CENAS_CONFIG);
+    expect(cenas).toHaveLength(5);
+    const totalUnidades = cenas.reduce((a, b) => a + b.cantidad, 0);
+    const totalSoles = cenas.reduce((a, b) => a + b.total, 0);
+    expect(totalUnidades).toBe(14); // (0 + 4 + 3 = 7 Pasajeros) + (4 + 1 + 2 = 7 Guías) = 14 cenas
+    expect(totalSoles).toBe(280); // 7 * 25 (175) + 7 * 15 (105) = 280.00 exactos!
+  });
+
+  it('detecta unidades reales cuando Cantidad=1.00 pero la descripción dice "4 CENAS ..." y soporta tablas PSE con Código', () => {
+    // Caso 1: Factura emitida con Cantidad = 1.00 pero glosa "4 CENAS G/C ..." por S/ 60.00
+    const bundledPdf = [
+      'FACTURA ELECTRONICA',
+      'RUC: 10459037336',
+      'E001-1600',
+      'Fecha de Emisión : 28/11/2026',
+      'Señor(es) : COLONIAL TOURS SRL',
+      'RUC : 20272990086',
+      'Cantidad Unidad Medida Descripción Valor Unitario ICBPER',
+      '1.00 UNIDAD 4 CENAS G/C VICTOR RIVERO, ROY JORDAN(SERVICIO 3 DE ENERO DEL 2026) 54.2986 0.00',
+      'Sub Total Ventas : S/ 54.30',
+      'IGV : S/ 5.70',
+      'Importe Total : S/ 60.00',
+    ].join('\n');
+
+    const p1 = parseSunatText(bundledPdf, 'PDF-DOC-E001-160010459037336.pdf');
+    expect(p1.cantidadItemsFacturados).toBe(1);
+    expect(p1.unidadesServicioDetectadas).toBe(4);
+
+    // Caso 2: Tabla PSE con Código al inicio y Precio con IGV + Total
+    const psePdf = [
+      'FACTURA ELECTRONICA F001-000245',
+      'RUC: 20601948271',
+      'Fecha de Emisión: 28/11/2026',
+      'Cliente: CORPORACION SUR SAC',
+      'RUC: 20100047218',
+      'CODIGO CANT. UNID. DESCRIPCION P.UNIT IMPORTE',
+      'SRV-01 6.00 NIU SERVICIO CORPORATIVO DE ALIMENTACION S/ 25.00 S/ 150.00',
+      'Op. Gravada: S/ 127.12',
+      'IGV: S/ 22.88',
+      'Total a Pagar: S/ 150.00',
+    ].join('\n');
+
+    const p2 = parseSunatText(psePdf, 'F001-245.pdf');
+    expect(p2.serieNumero).toBe('F001-000245');
+    expect(p2.total).toBe(150);
+    expect(p2.items).toHaveLength(1);
+    expect(p2.items[0].cantidad).toBe(6);
+    expect(p2.items[0].precioUnitarioConIgv).toBe(25);
+  });
+
+  it('extrae el 100% de las 14 páginas (262 registros, 0 descripciones cortadas) del PDF real subido si está disponible localmente', async () => {
+    const real14PagePath =
+      'C:/Users/cf039/.gemini/antigravity/brain/d2580ec3-f310-4b7e-ae41-0e2beb4ed180/.user_uploaded/media_1796082707685_1a1c51d5.pdf';
+    if (!fs.existsSync(real14PagePath)) return;
+
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const data = new Uint8Array(fs.readFileSync(real14PagePath));
+    const doc = await pdfjs.getDocument({ data }).promise;
+    expect(doc.numPages).toBe(14);
+
+    const visualLines: string[] = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      const pos = tc.items
+        .filter((it) => 'str' in it && it.str.trim())
+        .map((it) => {
+          const item = it as { str: string; transform: number[] };
+          return { str: item.str.trim(), x: item.transform[4], y: item.transform[5] };
+        });
+      pos.sort((a, b) => b.y - a.y || a.x - b.x);
+      const rows: Array<{ y: number; cells: Array<{ x: number; str: string }> }> = [];
+      for (const tok of pos) {
+        const ex = rows.find((r) => Math.abs(r.y - tok.y) <= 3.5);
+        if (ex) ex.cells.push({ x: tok.x, str: tok.str });
+        else rows.push({ y: tok.y, cells: [{ x: tok.x, str: tok.str }] });
+      }
+      for (const r of rows) {
+        r.cells.sort((a, b) => a.x - b.x);
+        visualLines.push(r.cells.map((c) => c.str).join(' '));
+      }
+    }
+    await doc.destroy();
+
+    const fullText = visualLines.join('\n');
+    const registros = parsearTextoRelacionCenas(fullText, DEFAULT_BATCH_CENAS_CONFIG);
+
+    // Deben estar ABSOLUTAMENTE LOS 262 REGISTROS de las 14 páginas (177 Pasajeros + 85 Guías)
+    expect(registros).toHaveLength(262);
+    expect(registros.filter((r) => r.tipo === 'PASAJERO')).toHaveLength(177);
+    expect(registros.filter((r) => r.tipo === 'GUIA')).toHaveLength(85);
+
+    // Ninguna descripción debe quedar truncada ni con doble "(SERVICIO"
+    const truncadas = registros.filter(
+      (r) => !r.descripcionSunat.endsWith(')') || (r.descripcionSunat.match(/\(SERVICIO/g) || []).length !== 1
+    );
+    expect(truncadas).toHaveLength(0);
+
+    // Suma exacta de las 262 filas del documento: 579 cenas pasajeros + 149 cenas guías = 728 cenas = S/ 16,710.00
+    expect(registros.reduce((a, b) => a + b.cantidad, 0)).toBe(728);
+    expect(roundSunat(registros.reduce((a, b) => a + b.total, 0), 2)).toBe(16710);
   });
 });

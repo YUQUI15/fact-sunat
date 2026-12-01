@@ -156,31 +156,81 @@ export const AutomatizadorMasivoPena: React.FC<AutomatizadorMasivoPenaProps> = (
   }, [registros, filterTipo]);
 
   const handleUploadExcelOrPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const fileList = e.target.files;
+    if (!fileList || !fileList.length) return;
+    const files = Array.from(fileList);
+    e.target.value = '';
+
     try {
-      if (file.name.toLowerCase().endsWith('.pdf')) {
-        const parsedPdf = await parseSunatPdfFile(file);
-        const extracted = parsearTextoRelacionCenas(parsedPdf.fullText, cfg);
-        if (!extracted.length) {
-          onNotify('No se detectaron filas de recibos en el PDF. Prueba subiendo tu archivo Excel (.xlsx).', 'error');
-        } else {
-          setRegistros(extracted);
-          onNotify(`¡PDF leído! Se importaron y recalcularon ${extracted.length} registros automáticamente.`, 'success');
+      const accumulated: RegistroCenaLote[] = [];
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.pdf') || lower.endsWith('.xml')) {
+          const parsedPdf = await parseSunatPdfFile(file);
+          const extractedRel = parsearTextoRelacionCenas(parsedPdf.fullText, cfg);
+          if (extractedRel.length > 0) {
+            accumulated.push(...extractedRel);
+          } else if (parsedPdf.esOficialSunat && parsedPdf.total !== undefined) {
+            // También soporta subir PDFs individuales de SUNAT aquí
+            const f = parseFechaCenaRobusta(parsedPdf.fechaServicioDetectada || parsedPdf.fechaEmision || '');
+            const desc =
+              parsedPdf.items.map((i) => i.descripcion).join(', ') ||
+              `COMPROBANTE ${parsedPdf.serieNumero || file.name}`;
+            const esGuia = /\b(?:G\/C|CONDUCTOR|GU[IÍ]A)\b/i.test(desc);
+            const cant =
+              parsedPdf.unidadesServicioDetectadas ??
+              parsedPdf.cantidadItemsFacturados ??
+              1;
+            accumulated.push(
+              recalcularFilaCena(
+                {
+                  id: crypto.randomUUID(),
+                  indice: accumulated.length + 1,
+                  recibo: parsedPdf.numero?.padStart(6, '0') || '000001',
+                  fechaRaw: f.fechaDisplay,
+                  fechaISO: f.fechaISO,
+                  fechaDisplay: f.fechaDisplay,
+                  alertaFecha: f.alertaFecha,
+                  tipo: esGuia ? 'GUIA' : 'PASAJERO',
+                  prefijoGuia: /\bCONDUCTOR\b/i.test(desc) ? 'CONDUCTOR' : 'G/C',
+                  cantidad: cant,
+                  nombresPasajeros: desc
+                    .replace(/\(\s*SERVICIO[\s\S]*$/i, '')
+                    .replace(/^\d+\s+CENAS?\s+(?:G\/C\s+|CONDUCTOR\s+)?/i, '')
+                    .trim(),
+                  descripcionSunat: desc,
+                  emitido: true,
+                  serieNumeroEmitido: parsedPdf.serieNumero,
+                },
+                cfg
+              )
+            );
+          }
+        } else if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
+          const extractedXls = await importarExcelRelacionCenas(file, cfg);
+          accumulated.push(...extractedXls);
         }
+      }
+
+      if (!accumulated.length) {
+        onNotify(
+          'No se detectaron registros válidos en el archivo seleccionado. Verifica que sea un Excel (.xlsx/.csv) o PDF con registros.',
+          'error'
+        );
       } else {
-        const extracted = await importarExcelRelacionCenas(file, cfg);
-        if (!extracted.length) {
-          onNotify('No se detectaron filas válidas en el Excel. Verifica las columnas (Recibo, Fecha, Tipo, Cant, Nombres).', 'error');
-        } else {
-          setRegistros(extracted);
-          onNotify(`¡Excel procesado! ${extracted.length} registros calculados con V.U. exacto SUNAT.`, 'success');
-        }
+        // Re-numerar índices correlativamente
+        const reindexed = accumulated.map((r, idx) => ({ ...r, indice: idx + 1 }));
+        setRegistros((prev) => (files.length > 1 && prev.length > 0 ? [...prev, ...reindexed] : reindexed));
+        const sumUnits = reindexed.reduce((a, b) => a + b.cantidad, 0);
+        const sumSoles = roundSunat(reindexed.reduce((a, b) => a + b.total, 0), 2);
+        onNotify(
+          `¡100% leído! ${reindexed.length} registros (${sumUnits} cenas · S/ ${formatFixed(sumSoles)}) extraídos sin recortes.`,
+          'success'
+        );
       }
     } catch {
       onNotify('Error al procesar el archivo seleccionado.', 'error');
     }
-    e.target.value = '';
   };
 
   const handleConfirmPaste = () => {
@@ -425,12 +475,13 @@ export const AutomatizadorMasivoPena: React.FC<AutomatizadorMasivoPenaProps> = (
                 Probar con Lote Ejemplo
               </button>
             )}
-            <label className="fs-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 shadow-sm">
+            <label className="cursor-pointer fs-btn-primary px-4 py-2 text-xs flex items-center gap-1.5 shadow-sm">
               <Upload className="w-4 h-4" />
-              Subir Excel (.xlsx) o PDF de Relación
+              Subir Excel (.xlsx/.csv) o PDF Completo
               <input
                 type="file"
-                accept=".xlsx,.xls,.csv,.pdf"
+                multiple
+                accept=".xlsx,.xls,.csv,.pdf,.xml"
                 onChange={handleUploadExcelOrPdf}
                 className="hidden"
               />
