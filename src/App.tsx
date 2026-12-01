@@ -12,6 +12,7 @@ import {
   Moon,
   Music,
   Rocket,
+  Scale,
   Settings,
   Sparkles,
   Sun,
@@ -40,6 +41,7 @@ import { BandejaComprobantes } from './components/BandejaComprobantes';
 import { EstacionEmision } from './components/EstacionEmision';
 import { OrganizadorCarpetas } from './components/OrganizadorCarpetas';
 import { AuditoriaPdfs } from './components/AuditoriaPdfs';
+import { LiquidacionMasivaPdfs } from './components/LiquidacionMasivaPdfs';
 import { SeePenaShow } from './components/SeePenaShow';
 import { DashboardResumen } from './components/DashboardResumen';
 import { ClientesConfig } from './components/ClientesConfig';
@@ -51,6 +53,7 @@ export type NavTab =
   | 'EMISION'
   | 'CARPETAS'
   | 'AUDITORIA'
+  | 'LIQUIDACION'
   | 'DASHBOARD'
   | 'SEE_PENA'
   | 'GUIA'
@@ -203,8 +206,15 @@ export default function App() {
       icon: <FileSearch className="w-4 h-4" />,
     },
     {
-      id: 'DASHBOARD',
+      id: 'LIQUIDACION',
       num: '07',
+      label: 'Liquidación 500+ PDFs',
+      sub: 'Cuentas generales y cierre',
+      icon: <Scale className="w-4 h-4" />,
+    },
+    {
+      id: 'DASHBOARD',
+      num: '08',
       label: 'Reportes y Cierre',
       sub: 'KPIs, IGV y auditoría',
       icon: <BarChart3 className="w-4 h-4" />,
@@ -603,6 +613,16 @@ export default function App() {
               onSendCorrectedToBandeja={(nuevos) => {
                 setComprobantes((prev) => [...nuevos, ...prev]);
                 setActiveTab('BANDEJA');
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'LIQUIDACION' && (
+            <LiquidacionMasivaPdfs
+              config={config}
+              onImportToBandeja={(nuevos) => {
+                setComprobantes((prev) => [...nuevos, ...prev]);
               }}
               onNotify={notify}
             />

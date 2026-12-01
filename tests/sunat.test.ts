@@ -28,6 +28,12 @@ import {
 } from '../src/lib/penaBatchAutomatizador';
 import { buildAutoPilotoQueue } from '../src/lib/sunatSolExtensionBuilder';
 import {
+  buildLiquidacionExcelBuffer,
+  computeLiquidacionGeneral,
+  type LiquidacionParams,
+  type LiquidacionRawEntry,
+} from '../src/lib/pdfLiquidacionEngine';
+import {
   buildCleanPdfFileName,
   getFechaJerarquia,
   resolveFolderPaths,
@@ -516,5 +522,164 @@ describe('SEE Exclusivo Peña Show (penaShowEngine)', () => {
     expect(queue).toHaveLength(3);
     expect(queue[0].rucDniCliente).toBe('20272990086');
     expect(queue[0].items[0].tipoItem).toBe('BIEN'); // NIU = UNIDAD
+  });
+});
+
+describe('Liquidación Masiva de 500+ PDFs SUNAT (pdfLiquidacionEngine)', () => {
+  it('reconstruye ítems multilínea de PDF real SUNAT SEE-SOL (E001-1509) y extrae fecha real del servicio', () => {
+    const realPdfOcr = [
+      'QUENAS PEÑA SHOW RESTAURANT',
+      'ROCA SANCA ESTHER ROSARIO',
+      'FACTURA ELECTRONICA',
+      'RUC: 10459037336',
+      'E001-1509',
+      'Fecha de Emisión : 26/11/2026 Forma de pago: Contado',
+      'Señor(es) : COLONIAL TOURS SRL',
+      'RUC : 20272990086',
+      'Cantidad Unidad Medida Descripción Valor Unitario ICBPER',
+      '1.00 UNIDAD 1 CENA CONDUCTOR FRANCISCO CASANI(SERVICIO 24 13.574 0.00',
+      'DE OCTUBRE DEL 2026)',
+      'Valor de Venta de Operaciones Gratuitas : S/ 0.00',
+      'Sub Total Ventas : S/ 13.57',
+      'IGV : S/ 1.43',
+      'Importe Total : S/ 15.00',
+    ].join('\n');
+
+    const parsed = parseSunatText(realPdfOcr, 'PDF-DOC-E001-150910459037336.pdf');
+    expect(parsed.serieNumero).toBe('E001-001509');
+    expect(parsed.rucEmisor).toBe('10459037336');
+    expect(parsed.docCliente).toBe('20272990086');
+    expect(parsed.razonSocialCliente).toBe('COLONIAL TOURS SRL');
+    expect(parsed.total).toBe(15);
+    expect(parsed.tasaIgvDetectada).toBe(10.5);
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0].descripcion).toBe(
+      '1 CENA CONDUCTOR FRANCISCO CASANI(SERVICIO 24 DE OCTUBRE DEL 2026)'
+    );
+    expect(parsed.fechaServicioDetectada).toBe('2026-10-24');
+  });
+
+  it('liquida lote masivo de 550 PDFs descontando Notas de Crédito, omitiendo duplicados y detectando huecos de serie', () => {
+    const entries: LiquidacionRawEntry[] = [];
+
+    // 550 facturas únicas (correlativos 1001..1551 saltando intencionalmente el 1250)
+    for (let idx = 0; idx < 550; idx++) {
+      const correlativo = idx >= 249 ? 1001 + idx + 1 : 1001 + idx; // salta 1250
+      const esColonial = idx % 2 === 0;
+      const rucCli = esColonial ? '20272990086' : '20454089123';
+      const nomCli = esColonial ? 'COLONIAL TOURS SRL' : 'COLCA TREK SAC';
+      const txt = [
+        'FACTURA ELECTRONICA',
+        'RUC: 10459037336',
+        `E001-${correlativo}`,
+        'Fecha de Emisión : 26/11/2026',
+        `Señor(es) : ${nomCli}`,
+        `RUC : ${rucCli}`,
+        '2.00 UNIDAD 2 CENAS PASAJEROS(SERVICIO 15 DE OCTUBRE DEL 2026) 22.6244 0.00',
+        'Sub Total Ventas : S/ 45.25',
+        'IGV : S/ 4.75',
+        'Importe Total : S/ 50.00',
+      ].join('\n');
+      const fn = `PDF-DOC-E001-${correlativo}10459037336.pdf`;
+      entries.push({
+        id: `f_${correlativo}`,
+        fileName: fn,
+        relativePath: `Noviembre/${fn}`,
+        parsed: parseSunatText(txt, fn, `Noviembre/${fn}`),
+      });
+    }
+
+    // Agregar 3 duplicados exactos en otra subcarpeta (NO deben sumarse doble)
+    for (const dupCorr of [1001, 1002, 1003]) {
+      const fn = `PDF-DOC-E001-${dupCorr}10459037336 (1).pdf`;
+      entries.push({
+        id: `dup_${dupCorr}`,
+        fileName: fn,
+        relativePath: `Noviembre/Copia/${fn}`,
+        parsed: entries.find((e) => e.id === `f_${dupCorr}`)!.parsed,
+      });
+    }
+
+    // Agregar 2 Notas de Crédito de S/ 50.00 cada una (anulan E001-1005 y E001-1010)
+    [1005, 1010].forEach((modCorr, i) => {
+      const ncNum = i + 1;
+      const ncTxt = [
+        'NOTA DE CREDITO ELECTRONICA',
+        'RUC: 10459037336',
+        `E001-${ncNum}`,
+        'Fecha de Emisión : 28/11/2026',
+        'Señor(es) : COLONIAL TOURS SRL',
+        'RUC : 20272990086',
+        `Factura Electrónica : E001-${modCorr}`,
+        'Sub Total Ventas : S/ 45.25',
+        'IGV : S/ 4.75',
+        'Importe Total : S/ 50.00',
+      ].join('\n');
+      const fn = `PDF-NC-E001-${ncNum}10459037336.pdf`;
+      entries.push({
+        id: `nc_${ncNum}`,
+        fileName: fn,
+        relativePath: `Noviembre/NC/${fn}`,
+        parsed: parseSunatText(ncTxt, fn, `Noviembre/NC/${fn}`),
+      });
+    });
+
+    // Agregar 1 PDF informativo no-comprobante (relación) en la misma carpeta
+    entries.push({
+      id: 'rel_1',
+      fileName: 'Descripciones_para_Facturacion.pdf',
+      relativePath: 'Noviembre/Descripciones_para_Facturacion.pdf',
+      parsed: parseSunatText('DESCRIPCIONES PARA FACTURACION SUNAT - LISTADO INTERNO', 'Descripciones_para_Facturacion.pdf'),
+    });
+
+    const params: LiquidacionParams = {
+      tituloLiquidacion: 'LIQUIDACION NOVIEMBRE',
+      periodoReferencia: '2026-11',
+      tipoCambioUsd: 3.75,
+      regimen: 'MYPE_10',
+      coeficientePersonalizado: 1.5,
+      comprasFactura18ConIgv: 1180, // IGV compras = 180.00
+      comprasFactura105ConIgv: 0,
+      igvComprasAdicionalDirecto: 0,
+      saldoFavorIgvAnterior: 0,
+      descontarImpuestosEnCaja: true,
+      tasaDetraccionSpot: 0,
+      umbralDetraccionPen: 700,
+      gastosDeducciones: [{ id: 'g1', concepto: 'Honorarios contables', categoria: 'HONORARIOS', monto: 300 }],
+      pagosPorCliente: {
+        '20272990086': { montoCobrado: 5000, estadoManual: 'AUTO' },
+      },
+    };
+
+    const res = computeLiquidacionGeneral(entries, params);
+
+    // 550 Facturas + 2 Notas de Crédito = 552 comprobantes únicos válidos
+    expect(res.facturasCount).toBe(550);
+    expect(res.notasCreditoCount).toBe(2);
+    expect(res.comprobantesValidosCount).toBe(552);
+    expect(res.duplicadosDescartados).toHaveLength(3);
+    expect(res.archivosNoComprobante).toHaveLength(1);
+
+    // Ventas brutas: 550 * 50 = 27,500.00 | NC: 2 * 50 = 100.00 | Venta Neta = 27,400.00
+    expect(res.ventasBrutasPen).toBe(27500);
+    expect(res.descuentoNotasCreditoPen).toBe(100);
+    expect(res.ventaNetaTotalPen).toBe(27400);
+    expect(res.unidadesTotalesNetas).toBe(1096); // (550 - 2) * 2 cenas
+
+    // Serie E001 de Facturas debe detectar exactamente 1 correlativo faltante: E001-001250
+    const serieFact = res.auditoriaSeries.find((s) => s.tipoComprobante === '01' && s.serie === 'E001');
+    expect(serieFact?.totalFaltantes).toBe(1);
+    expect(serieFact?.faltantes).toEqual(['E001-001250']);
+
+    // Factura E001-001005 debe figurar marcada como afectada por NC E001-000001
+    const f1005 = res.comprobantes.find((c) => c.tipoComprobante === '01' && c.serieNumero === 'E001-001005');
+    expect(f1005?.afectadoPorNc).toBe('E001-000001');
+
+    // Crédito fiscal compras S/ 1,180 al 18% = S/ 180.00
+    expect(res.igvCompras18Pen).toBe(180);
+
+    // Excel Maestro de 7 hojas genera buffer binario válido
+    const xlsxBuf = buildLiquidacionExcelBuffer(res, params, DEFAULT_CONFIG);
+    expect(xlsxBuf.byteLength).toBeGreaterThan(5000);
   });
 });
