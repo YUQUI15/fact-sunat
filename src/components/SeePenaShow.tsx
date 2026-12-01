@@ -21,7 +21,9 @@ import {
   Users,
   UtensilsCrossed,
   Wallet,
+  Zap,
 } from 'lucide-react';
+import { AutomatizadorMasivoPena } from './AutomatizadorMasivoPena';
 import type { ComprobanteRecord, EmpresaEmisoraConfig, TipoDocIdentidad } from '../types/sunat';
 import type {
   AgenciaTuristica,
@@ -62,7 +64,7 @@ interface SeePenaShowProps {
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
-type PenaSubTab = 'SALON' | 'RESERVAS' | 'CARTA' | 'TICKETS' | 'CIERRE';
+type PenaSubTab = 'AUTOMATIZADOR' | 'SALON' | 'RESERVAS' | 'CARTA' | 'TICKETS' | 'CIERRE';
 
 const CATEGORIAS_META: Record<CategoriaCartaPena, string> = {
   PAQUETES_SHOW: 'Paquetes Cena + Show',
@@ -81,7 +83,7 @@ export const SeePenaShow: React.FC<SeePenaShowProps> = ({
   onActiveTablesChange,
   onNotify,
 }) => {
-  const [subTab, setSubTab] = useState<PenaSubTab>('SALON');
+  const [subTab, setSubTab] = useState<PenaSubTab>('AUTOMATIZADOR');
   const [penaCfg, setPenaCfg] = useState<ConfigSeePena>(() => penaStorage.loadConfig());
   const [carta, setCarta] = useState<ProductoCartaPena[]>(() => penaStorage.loadCarta());
   const [mesas, setMesas] = useState<MesaSalonPena[]>(() => penaStorage.loadMesas());
@@ -1059,15 +1061,16 @@ export const SeePenaShow: React.FC<SeePenaShowProps> = ({
         </div>
       )}
 
-      {/* Sub-navegación de los 5 Módulos del SEE Peña Show */}
+      {/* Sub-navegación de los 6 Módulos del SEE Peña Show */}
       <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-soft)]">
         {(
           [
-            { id: 'SALON', label: '1. Salón & Comandas POS', icon: <UtensilsCrossed className="w-3.5 h-3.5" />, badge: statsSalon.ocupadas },
-            { id: 'RESERVAS', label: '2. Agencias & Vouchers', icon: <CalendarClock className="w-3.5 h-3.5" />, badge: reservas.filter((r) => r.estado === 'CONFIRMADA').length },
-            { id: 'CARTA', label: '3. Carta & Tarifas Show', icon: <Music className="w-3.5 h-3.5" /> },
-            { id: 'TICKETS', label: '4. Tickets 80mm & SEE', icon: <Receipt className="w-3.5 h-3.5" />, badge: tickets.length },
-            { id: 'CIERRE', label: '5. Cierre de Función & Caja', icon: <Wallet className="w-3.5 h-3.5" /> },
+            { id: 'AUTOMATIZADOR', label: '⚡ 1. Emisión Masiva Cenas (Auto-Piloto)', icon: <Zap className="w-3.5 h-3.5" /> },
+            { id: 'SALON', label: '2. Salón & Comandas POS', icon: <UtensilsCrossed className="w-3.5 h-3.5" />, badge: statsSalon.ocupadas },
+            { id: 'RESERVAS', label: '3. Agencias & Vouchers', icon: <CalendarClock className="w-3.5 h-3.5" />, badge: reservas.filter((r) => r.estado === 'CONFIRMADA').length },
+            { id: 'CARTA', label: '4. Carta & Tarifas', icon: <Music className="w-3.5 h-3.5" /> },
+            { id: 'TICKETS', label: '5. Tickets 80mm & SEE', icon: <Receipt className="w-3.5 h-3.5" />, badge: tickets.length },
+            { id: 'CIERRE', label: '6. Cierre & Caja', icon: <Wallet className="w-3.5 h-3.5" /> },
           ] as Array<{ id: PenaSubTab; label: string; icon: React.ReactNode; badge?: number }>
         ).map((t) => {
           const active = subTab === t.id;
@@ -1091,6 +1094,19 @@ export const SeePenaShow: React.FC<SeePenaShowProps> = ({
           );
         })}
       </div>
+
+      {/* =================================================================== */}
+      {/* MÓDULO 0: AUTOMATIZADOR MASIVO DE CENAS (AUTO-PILOTO SUNAT SOL/API) */}
+      {/* =================================================================== */}
+      {subTab === 'AUTOMATIZADOR' && (
+        <AutomatizadorMasivoPena
+          emisorGeneral={emisorGeneral}
+          onEmitBatchToBandeja={(nuevos) => {
+            onRegisterComprobantes(nuevos);
+          }}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* =================================================================== */}
       {/* MÓDULO 1: SALÓN, ZONAS, COMANDA EN VIVO Y EMISOR SEE                */}

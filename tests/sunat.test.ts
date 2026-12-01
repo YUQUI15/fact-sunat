@@ -22,6 +22,12 @@ import {
   splitAmountExactCentavos,
 } from '../src/lib/penaShowEngine';
 import {
+  convertirLoteCenasAComprobantes,
+  DEFAULT_BATCH_CENAS_CONFIG,
+  parsearTextoRelacionCenas,
+} from '../src/lib/penaBatchAutomatizador';
+import { buildAutoPilotoQueue } from '../src/lib/sunatSolExtensionBuilder';
+import {
   buildCleanPdfFileName,
   getFechaJerarquia,
   resolveFolderPaths,
@@ -462,5 +468,53 @@ describe('SEE Exclusivo Peña Show (penaShowEngine)', () => {
     expect(comprobante.items).toHaveLength(2);
     expect(ticket.pax).toBe(14);
     expect(ticket.importeTotal).toBe(1260);
+  });
+
+  it('procesa Relación Masiva de Cenas (Pasajeros S/ 25 y Guías S/ 15 al 10.5% IGV), detecta fecha 1900 y arma cola Auto-Piloto SOL', () => {
+    const rawPdfAndExcelSample = [
+      '1 000605 03/01/2024 Guía 4 4 CENAS G/C VICTOR RIVERO, HENRRY VALENCIA, ROY JORDAN, FELIPE CARCAMO(SERVICIO 3 DE ENERO DEL 2024) S/ 60.00',
+      '2 000606 03/01/2024 Pasajero 2 2 CENAS ANGELA ZIMMER, DENNIFER HILTER(SERVICIO 3 DE ENERO DEL 2024) S/ 50.00',
+      '248 000421 24/01/1900* Pasajero 2 2 CENAS CELINE SCHMUZIGER, NADINE HEINZELMAN(SERVICIO 24 DE ENERO DEL 1900) S/ 50.00',
+    ].join('\n');
+
+    const rows = parsearTextoRelacionCenas(rawPdfAndExcelSample, DEFAULT_BATCH_CENAS_CONFIG);
+    expect(rows).toHaveLength(3);
+
+    // Guía: 4 cenas × S/ 15 = S/ 60.00, V.U. al 10.5% = 13.5747
+    expect(rows[0].tipo).toBe('GUIA');
+    expect(rows[0].cantidad).toBe(4);
+    expect(rows[0].total).toBe(60);
+    expect(rows[0].valorUnitarioSunat).toBe('13.5747');
+    expect(rows[0].descripcionSunat).toContain('4 CENAS G/C VICTOR RIVERO');
+
+    // Pasajero: 2 cenas × S/ 25 = S/ 50.00, V.U. al 10.5% = 22.6244
+    expect(rows[1].tipo).toBe('PASAJERO');
+    expect(rows[1].total).toBe(50);
+    expect(rows[1].valorUnitarioSunat).toBe('22.6244');
+
+    // Alerta automática por año 1900 en recibo 000421
+    expect(rows[2].recibo).toBe('000421');
+    expect(rows[2].alertaFecha).toBeTruthy();
+
+    // Consolidación en 1 factura de 2 líneas vs 3 facturas individuales + cola Auto-Piloto
+    const consolidada = convertirLoteCenasAComprobantes(
+      rows,
+      DEFAULT_BATCH_CENAS_CONFIG,
+      'UNA_FACTURA_RESUMEN_2_LINEAS'
+    );
+    expect(consolidada).toHaveLength(1);
+    expect(consolidada[0].items).toHaveLength(2);
+    expect(calculateComprobante(consolidada[0]).importeTotal).toBe(160);
+
+    const individuales = convertirLoteCenasAComprobantes(
+      rows,
+      DEFAULT_BATCH_CENAS_CONFIG,
+      'UNA_POR_RECIBO'
+    );
+    expect(individuales).toHaveLength(3);
+    const queue = buildAutoPilotoQueue(individuales);
+    expect(queue).toHaveLength(3);
+    expect(queue[0].rucDniCliente).toBe('20272990086');
+    expect(queue[0].items[0].tipoItem).toBe('BIEN'); // NIU = UNIDAD
   });
 });
